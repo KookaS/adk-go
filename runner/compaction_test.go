@@ -1249,6 +1249,7 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 	})
 
 	const turns, lastTurns = 120, 40
+	const turnChars = 200 // one 100-character question and one 100-character reply
 	folds, recentFolds := 0, 0
 	for i := 1; i <= turns; i++ {
 		before := s.windowsSince(0)
@@ -1258,6 +1259,16 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 		// Only tail retention hands summaries to the summarizer: the sliding
 		// window never re-summarizes one. So a window holding one is a fold.
 		folded := slices.ContainsFunc(s.windowsSince(len(before)), func(w string) bool { return strings.Contains(w, summaryMarker) })
+		// Every call stays bounded, not only the one right after a fold. The
+		// bound is one turn above the threshold rather than the threshold: a
+		// turn can cross it just after the sliding window has summarized
+		// everything before the retained tail, which leaves tail retention no
+		// raw window to fold into until the next turn adds one. The summary
+		// count is not bounded between folds, since the sliding window grows
+		// the chain again on every interval.
+		if got := m.last().chars; got > 4*threshold+turnChars {
+			t.Errorf("turn %d: prompt is %d characters, want at most one turn (%d characters) over the %d-character threshold", i, got, turnChars, 4*threshold)
+		}
 		if !folded {
 			continue
 		}
@@ -1280,13 +1291,6 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 	}
 	if recentFolds > lastTurns/4 {
 		t.Errorf("tail retention folded on %d of the last %d turns, want it rare once the chain is rolled up", recentFolds, lastTurns)
-	}
-	// And the session ends bounded, not only right after each fold.
-	if got := summariesIn(m.last()); got > 2 {
-		t.Errorf("final prompt carries %d summaries, want at most 2", got)
-	}
-	if got := m.last().chars; got > 4*threshold {
-		t.Errorf("final prompt is %d characters, want it under the %d-character threshold", got, 4*threshold)
 	}
 	t.Logf("folds: %d total, %d in the last %d turns; last prompt %d characters, %d summaries; summarizer calls %d",
 		folds, recentFolds, lastTurns, m.last().chars, summariesIn(m.last()), s.callCount())
