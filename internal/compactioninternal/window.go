@@ -120,27 +120,6 @@ func callObligationKey(call *genai.FunctionCall, eventIndex int) string {
 // Ties are broken by stream position rather than by greatest end timestamp,
 // because the summary written later saw more history and supersedes the earlier
 // one even when both cover the same range.
-// LatestCompactionEventInScope is [LatestCompactionEvent] restricted to records
-// belonging to one branch and isolation scope.
-//
-// Tail retention seeds each new window with the previous summary so history
-// stays one rolling summary. Taking the latest record across every branch and
-// then refusing it on a scope mismatch is not the same thing: when a sibling
-// branch compacted more recently, the seed is dropped and this branch never
-// rolls up its own earlier summary, so it accumulates a chain of them and the
-// bound quietly stops applying to it. Nothing is lost, which is why it is easy
-// to miss.
-func LatestCompactionEventInScope(events []*session.Event, branch, isolationScope string) *session.Event {
-	scoped := make([]*session.Event, 0, len(events))
-	for _, ev := range events {
-		if !hasCompaction(ev) || ev.Branch != branch || ev.IsolationScope != isolationScope {
-			continue
-		}
-		scoped = append(scoped, ev)
-	}
-	return LatestCompactionEvent(scoped)
-}
-
 func LatestCompactionEvent(events []*session.Event) *session.Event {
 	// Records collected once: asking isCompactionSubsumed per record would
 	// rescan the whole session each time.

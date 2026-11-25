@@ -93,34 +93,7 @@ type keptRange struct {
 // materializes each surviving summary in their place, preserving chronological
 // order.
 func substituteSummaries(events []*session.Event) []*session.Event {
-	var recAt []int
-	var recs []*session.Event
-	for j, ev := range events {
-		if hasCompaction(ev) {
-			recAt = append(recAt, j)
-			recs = append(recs, ev)
-		}
-	}
-
-	var kept []keptRange
-	for k, ev := range recs {
-		i := recAt[k]
-		if !HasUsableSummary(ev) {
-			continue
-		}
-		if ev.Actions.Compaction.EndTimestamp.Before(ev.Actions.Compaction.StartTimestamp) {
-			// An inverted range covers nothing; materializing its summary would
-			// duplicate content the raw events still supply. NewSummaryEvent
-			// rejects these, but session.EventCompaction is a plain struct that
-			// callers can also build directly.
-			continue
-		}
-		if isSubsumedAmong(i, ev.Actions.Compaction, recAt, recs) {
-			continue
-		}
-		pos, folded := foldCorrections(i, ev.Actions.Compaction, recAt, recs)
-		kept = append(kept, keptRange{index: pos, src: i, rng: folded})
-	}
+	kept := survivingRecords(events)
 
 	// Each surviving summary is emitted where the first event it covers sat,
 	// and the events it covers are dropped.
@@ -171,6 +144,41 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// survivingRecords returns the compaction ranges prompt assembly materializes,
+// in stream order: usable, not inverted, not subsumed, with corrections of the
+// same range folded in.
+func survivingRecords(events []*session.Event) []keptRange {
+	var recAt []int
+	var recs []*session.Event
+	for j, ev := range events {
+		if hasCompaction(ev) {
+			recAt = append(recAt, j)
+			recs = append(recs, ev)
+		}
+	}
+
+	var kept []keptRange
+	for k, ev := range recs {
+		i := recAt[k]
+		if !HasUsableSummary(ev) {
+			continue
+		}
+		if ev.Actions.Compaction.EndTimestamp.Before(ev.Actions.Compaction.StartTimestamp) {
+			// An inverted range covers nothing; materializing its summary would
+			// duplicate content the raw events still supply. NewSummaryEvent
+			// rejects these, but session.EventCompaction is a plain struct that
+			// callers can also build directly.
+			continue
+		}
+		if isSubsumedAmong(i, ev.Actions.Compaction, recAt, recs) {
+			continue
+		}
+		pos, folded := foldCorrections(i, ev.Actions.Compaction, recAt, recs)
+		kept = append(kept, keptRange{index: pos, src: i, rng: folded})
+	}
+	return kept
 }
 
 // summaryIndex is the stream position at which k's summary materializes: where

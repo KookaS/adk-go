@@ -336,17 +336,14 @@ func EstimateTokensFromContents(contents []*genai.Content) int {
 // retentionSize, which stay raw so the model keeps immediate continuity, and
 // trims the result with longestSelfContainedPrefix.
 //
-// When an earlier compaction exists its summary is prepended to the window, so
-// the new summary covers and supersedes it. That keeps history as one rolling
-// summary plus a raw tail, rather than an ever-growing chain of summaries.
+// Every summary still shown for this scope is prepended to the window, so the
+// new summary covers and supersedes all of them. That keeps history as one
+// rolling summary plus a raw tail, rather than an ever-growing chain of
+// summaries.
 func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope TurnScope) []*session.Event {
 	if retentionSize < 0 {
 		return nil
 	}
-
-	// Scoped to the window's own branch: a sibling branch compacting more
-	// recently must not stop this one rolling up its own previous summary.
-	latest := LatestCompactionEventInScope(events, scope.Branch, scope.IsolationScope)
 
 	// Candidates are the events no surviving summary stands in for, wherever
 	// they sit in the stream.
@@ -454,42 +451,106 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		return nil
 	}
 
-	if latest == nil {
+	if scope.Branch != window[0].Branch || scope.IsolationScope != window[0].IsolationScope {
+		// The turn's own summaries belong to a different scope than the window
+		// that would extend them. Compact the window on its own rather than
+		// merging across the boundary.
 		return window
 	}
+	return append(rollingSeeds(events, window, scope), window...)
+}
 
-	// Seed the window with the previous summary, timestamped at the start of
-	// the range it covered. The new compaction therefore spans a strictly wider
-	// range, which subsumes the old one at prompt-build time.
-	//
-	// The seed carries the previous summary's branch and isolation scope. It
-	// stands in for events that had them, and leaving the scope empty would
-	// make every summary built on top of it universally visible.
-	prev := latest.Actions.Compaction
-	seed := &session.Event{
-		// Labeled as the previous summary rather than left anonymous. Without
-		// it the seed is indistinguishable from an ordinary model turn, so the
-		// transcript renders a summary as if the agent had said it, and nothing
-		// downstream can tell how many times content has been re-summarized.
-		// The previous summary's own identity, so the compaction built on top
-		// of it inherits everything it stood for and supersedes it cleanly.
-		// A synthetic ID here would leave the old record covering events the
-		// new one does not, and both would materialize into the same prompt.
-		ID:             latest.ID,
-		Author:         "model",
-		Timestamp:      prev.StartTimestamp,
-		Branch:         latest.Branch,
-		IsolationScope: latest.IsolationScope,
-		LLMResponse:    model.LLMResponse{Content: prev.CompactedContent},
-		Actions:        session.EventActions{Compaction: prev},
+// rollingSeeds returns one seed per summary prompt assembly would show for
+// scope, in stream order, for a tail-retention window to fold in.
+//
+// Every surviving summary is folded, not just the newest. With both strategies
+// enabled the sliding window leaves a chain of summaries, and seeding only the
+// newest left the rest in the prompt for good: the new record's range started
+// at the newest summary's start and could not subsume the older ones, so the
+// prompt stayed over the threshold and every later model call paid for another
+// summarizer call. adk-python seeds only the newest
+// (src/google/adk/apps/compaction.py, _events_to_compact_for_token_threshold);
+// it has the same chain, and this deliberately diverges to keep tail retention
+// the bound it is documented to be.
+//
+// Each seed is timestamped at the start of the range it stands for, so the new
+// record's range contains it, and carries the record's own ID and range, so
+// newSummaryEvent treats what the record covers as represented rather than as
+// holes. That is what lets the new record subsume every seed. An event
+// between two folded summaries that neither covers and the window leaves out
+// is inside the new range and named as a hole, so it stays raw.
+//
+// The seed carries the summary's branch and isolation scope. It stands in for
+// events that had them, and leaving the scope empty would make every summary
+// built on top of it universally visible.
+func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.Event {
+	inWindow := make(map[*session.Event]struct{}, len(window))
+	for _, ev := range window {
+		inWindow[ev] = struct{}{}
 	}
-	if seed.Branch != window[0].Branch || seed.IsolationScope != window[0].IsolationScope {
-		// The rolling summary belongs to a different scope than the window that
-		// would extend it. Compact the window on its own rather than merging
-		// across the boundary.
-		return window
+	var seeds []*session.Event
+	for _, k := range survivingRecords(events) {
+		rec := events[k.src]
+		// Scoped to the window's own branch: a sibling branch's summary is not
+		// this one's to fold.
+		if rec.Branch != scope.Branch || rec.IsolationScope != scope.IsolationScope {
+			continue
+		}
+		// Corrections of this range name holes the surviving record does not,
+		// and prompt assembly folds them in. Seeding the stored range would
+		// count those stragglers as represented and drop them; seeding the
+		// folded one gives the new record holes the stored record lacks, so it
+		// cannot subsume it and both summaries stay. Leaving it unfolded keeps
+		// the new range clear of it.
+		if k.rng != rec.Actions.Compaction {
+			continue
+		}
+		if claimsUnsummarized(events, k, inWindow) {
+			continue
+		}
+		seeds = append(seeds, &session.Event{
+			// Labeled as the previous summary rather than left anonymous.
+			// Without it the seed is indistinguishable from an ordinary model
+			// turn, so the transcript renders a summary as if the agent had
+			// said it, and nothing downstream can tell how many times content
+			// has been re-summarized. The record's own identity, so the
+			// compaction built on top of it inherits everything it stood for
+			// and supersedes it cleanly. A synthetic ID here would leave the old
+			// record covering events the new one does not, and both would
+			// materialize into the same prompt.
+			ID:             rec.ID,
+			Author:         "model",
+			Timestamp:      k.rng.StartTimestamp,
+			Branch:         rec.Branch,
+			IsolationScope: rec.IsolationScope,
+			LLMResponse:    model.LLMResponse{Content: k.rng.CompactedContent},
+			Actions:        session.EventActions{Compaction: k.rng},
+		})
 	}
-	return append([]*session.Event{seed}, window...)
+	return seeds
+}
+
+// claimsUnsummarized reports whether folding k would let the new record cover
+// an event that nothing has summarized.
+//
+// newSummaryEvent reads a seed's range by time: whatever falls inside it and is
+// not a hole counts as represented, and is not named as a hole of the new
+// record. Prompt assembly reads it by time and position: a record covers only
+// events before it in the stream. An event stored after the record but stamped
+// inside its range, which the repair pass exists to name and can miss, is raw
+// in the prompt today. Folding the record would cover it with a summary that
+// never described it, so such a record is left unfolded unless the window
+// summarizes the event itself.
+func claimsUnsummarized(events []*session.Event, k keptRange, inWindow map[*session.Event]struct{}) bool {
+	for _, ev := range events[k.index+1:] {
+		if ev == nil || hasCompaction(ev) || !inRange(ev, k.rng) {
+			continue
+		}
+		if _, ok := inWindow[ev]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // traceDeclined records a compaction that was triggered but could not run.
