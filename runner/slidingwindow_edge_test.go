@@ -72,6 +72,40 @@ func TestSWEdgeStuckAfterOverflow(t *testing.T) {
 	}
 }
 
+// TestSWEdgeOversizedTurnNeverRecovers: one turn too large for the window
+// fails, a failed turn is not compacted, and its raw content is in every later
+// prompt, so the session stays stuck although a summary of that turn would fit.
+// Nothing retries after compacting on a context-overflow error.
+func TestSWEdgeOversizedTurnNeverRecovers(t *testing.T) {
+	t.Parallel()
+	skipUnlessEdgeRepro(t)
+
+	m := &windowModel{limit: 3000, replyLen: 50}
+	s := &shapedSummarizer{size: 300}
+	r, svc := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, Summarizer: s})
+
+	const turns = 12
+	failed := 0
+	for i := 1; i <= turns; i++ {
+		text := userText(i, 50, 0)
+		if i == 3 {
+			text = userText(i, 2800, 0) // a pasted document: fits alone, not with history
+		}
+		err := swTurn(t, r, "s", text)
+		if err != nil && !errors.Is(err, errFakeContextTooLong) {
+			t.Fatalf("turn %d: unexpected error: %v", i, err)
+		}
+		if err != nil {
+			failed++
+		}
+	}
+	t.Logf("window=%d chars, one 2,800-char turn at turn 3: %d of %d turns failed; summarizer calls %d; stored summaries %d",
+		m.limit, failed, turns, s.callCount(), len(compactionEventsIn(getSession(t, svc, "u", "s"))))
+	if failed == turns-2 {
+		t.Errorf("every turn from the oversized one on failed (%d of %d); a 300-char summary of it would have fit", failed, turns)
+	}
+}
+
 // TestSWEdgeChainGrowsWithoutBound: summaries are never re-summarized, so the
 // prompt grows by one summary per interval for the life of the session.
 func TestSWEdgeChainGrowsWithoutBound(t *testing.T) {
