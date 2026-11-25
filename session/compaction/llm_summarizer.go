@@ -117,6 +117,13 @@ type LLMSummarizerConfig struct {
 	// pasted documents and tool results re-emitted as text, so capping only tool
 	// content made the cost of the same payload depend on which kind of part it
 	// arrived in.
+	//
+	// The one exception is the text of a previous summary, an event carrying
+	// Actions.Compaction, which tail retention seeds into every window. It is
+	// rendered whole. A cut summary cannot be recovered on a later pass, since
+	// the next pass sees only the summary and the retained tail, so whatever a
+	// rolling summary listed past the cap, a durable-facts section included, was
+	// lost for good. Only MaxTranscriptChars bounds a previous summary.
 	MaxToolContentChars int
 
 	// MaxTranscriptChars caps the whole rendered transcript. Defaults to
@@ -130,6 +137,12 @@ type LLMSummarizerConfig struct {
 	// as covered, so dropping them from the transcript while still deleting them
 	// from history would lose them outright. Declining costs a larger prompt;
 	// the remedy is a smaller window.
+	//
+	// Before declining, every other part is shrunk to share what is left of
+	// the budget after any previous summary, which is never cut. A previous
+	// summary that alone exceeds the budget is therefore declined too: the
+	// rolling summary stays as it is and compaction reports an error until the
+	// cap is raised.
 	MaxTranscriptChars int
 
 	// Timeout bounds the summarization call. Zero, the default, means no
@@ -167,7 +180,8 @@ type LLMSummarizerConfig struct {
 // silently lose. Tool arguments and responses are truncated so compaction does
 // not inflate the very context it exists to shrink, and thoughts belonging to
 // an earlier compaction event are skipped so a previous summary's reasoning
-// does not leak into the next one.
+// does not leak into the next one. A previous summary's own text is rendered
+// whole; see [LLMSummarizerConfig.MaxToolContentChars].
 type LLMSummarizer struct {
 	model               model.LLM
 	promptTemplate      string
@@ -326,6 +340,9 @@ func (s *LLMSummarizer) formatEvents(events []*session.Event, cap int) string {
 				if !isCompaction {
 					lines = append(lines, fmt.Sprintf("%s (thought): %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, cap))))
 				}
+			case p.Text != "" && isCompaction:
+				// A previous summary is not cut. See summaryChars.
+				lines = append(lines, summaryLine(ev, p))
 			case p.Text != "":
 				lines = append(lines, fmt.Sprintf("%s: %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, cap))))
 			}
@@ -566,7 +583,14 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	// that room a window of many small parts grows under the pass that exists
 	// to shrink it, and is then refused with a size larger than the transcript
 	// this function had already rendered.
-	if parts := countRenderedParts(events); parts > 0 {
+	//
+	// A previous summary is rendered whole at any cap, so its size is taken off
+	// the budget first and the rest is shared among the other parts. Dividing
+	// the whole budget among all parts would let the summary overrun its share
+	// by its full length and the window be refused when shrinking the other
+	// parts harder would have fit.
+	summary, summaryParts := summaryChars(events)
+	if parts := countRenderedParts(events) - summaryParts; parts > 0 {
 		// The per-part room has to cover what formatEvents wraps around the
 		// value, not just the suffix truncateTo appends: the author label, the
 		// ": " after it, and the newline strings.Join puts between lines. A
@@ -582,7 +606,7 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 		// exactly the configuration that most needs it: the window was refused
 		// instead of shrunk, and since selection is size-capped the same window
 		// was refused on every later turn and compaction stopped for good.
-		if cap := s.maxTranscriptChars/parts - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
+		if cap := (s.maxTranscriptChars-summary)/parts - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
 			if shrunk := s.formatEvents(events, cap); utf8.RuneCountInString(shrunk) < size {
 				transcript, size = shrunk, utf8.RuneCountInString(shrunk)
 			}
@@ -591,8 +615,41 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	if size <= s.maxTranscriptChars {
 		return transcript, nil
 	}
+	if summary > 0 {
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; %d of those characters are a previous summary, which is never truncated: compact a smaller window or raise MaxTranscriptChars",
+			size, s.maxTranscriptChars, len(events), summary)
+	}
 	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
 		size, s.maxTranscriptChars, len(events))
+}
+
+// summaryLine renders one text part of a previous summary, uncut.
+func summaryLine(ev *session.Event, p *genai.Part) string {
+	return fmt.Sprintf("%s: %s", escapeLines(ev.Author), escapeLines(p.Text))
+}
+
+// summaryChars returns how many characters the previous summaries in events
+// take in the transcript, newline included, and how many lines they render.
+//
+// A previous summary is never truncated. Under tail retention it is the only
+// record of everything before the retained tail, and cutting it at the
+// per-part cap dropped whatever it listed last, permanently, on every pass
+// where it ran past the cap.
+func summaryChars(events []*session.Event) (chars, parts int) {
+	for _, ev := range events {
+		content := utils.Content(ev)
+		if content == nil || ev.Actions.Compaction == nil {
+			continue
+		}
+		for _, p := range content.Parts {
+			if p == nil || p.Thought || p.Text == "" {
+				continue
+			}
+			chars += utf8.RuneCountInString(summaryLine(ev, p)) + 1
+			parts++
+		}
+	}
+	return chars, parts
 }
 
 // countRenderedParts counts the parts formatEvents would render a line for.
@@ -610,7 +667,11 @@ func countRenderedParts(events []*session.Event) int {
 			// A placeholder is a rendered line too, so it counts against the
 			// budget. Leaving it out let a window of nothing but attachments
 			// report zero parts and divide by that.
-			if p.Text != "" || p.FunctionCall != nil || p.FunctionResponse != nil || utils.IsProsePart(p) || placeholderKind(p) != "" {
+			//
+			// A previous summary's thought renders nothing, so it does not:
+			// counting it split the budget with a line that never appears.
+			text := p.Text != "" && (!p.Thought || ev.Actions.Compaction == nil)
+			if text || p.FunctionCall != nil || p.FunctionResponse != nil || utils.IsProsePart(p) || placeholderKind(p) != "" {
 				n++
 			}
 		}
