@@ -75,6 +75,7 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 	if len(window) == 0 {
 		return nil, noop, nil
 	}
+	window = withFoldedChain(events, window, cfg.MaxSummaryTokens)
 
 	summary, finish, err := summarizeTraced(ctx, cfg, sess, invocationID, telemetry.CompactionTriggerSlidingWindow, window)
 	if err != nil {
