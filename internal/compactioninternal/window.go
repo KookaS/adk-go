@@ -349,8 +349,15 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	for i, id := range order {
 		position[id] = i
 	}
-	staleAt := func(idx int, ev *session.Event) bool {
-		return position[ev.InvocationID] >= firstNew && cover.coversAfter(idx, ev)
+	// skip reports whether an event stays out of the window: one no summary can
+	// cover, or one already summarized within the new invocations.
+	//
+	// Uncoverable events stay raw whatever is chosen, so summarizing them only
+	// repeats them. Behind a pending call, which pins the start of the slice,
+	// the same uncoverable event was sent to the summarizer again on every
+	// turn, and each new summary spanned back to it and named one more hole.
+	skip := func(idx int, ev *session.Event) bool {
+		return stuck[ev] || position[ev.InvocationID] >= firstNew && cover.coversAfter(idx, ev)
 	}
 
 	// Slice from the first uncovered event of startID through the last of
@@ -377,7 +384,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	endPos := position[endID]
 	first, last := -1, -1
 	for i, ev := range events {
-		if hasCompaction(ev) || staleAt(i, ev) {
+		if hasCompaction(ev) || skip(i, ev) {
 			continue
 		}
 		pos, known := position[ev.InvocationID]
@@ -405,11 +412,11 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		// overlap asked for it. Summaries themselves are never re-summarized,
 		// so a sliding-window compaction is a constant-factor reduction rather
 		// than a bound; tail retention is what bounds prompt growth.
-		if hasCompaction(ev) || staleAt(first+off, ev) {
+		if hasCompaction(ev) || skip(first+off, ev) {
 			continue
 		}
 		window = append(window, ev)
-		if !cover.coversAfter(first+off, ev) && !stuck[ev] {
+		if !cover.coversAfter(first+off, ev) {
 			uncovered[ev] = true
 		}
 	}
@@ -417,8 +424,10 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 }
 
 // UncoveredEvents counts the events of sess that no stored summary stands in
-// for, by the same rule selection uses. A stored summary that does not lower it
-// made no progress.
+// for, with the coverage test selection uses. Unlike selection's count of new
+// invocations it includes events no summary can cover and events with no
+// invocation ID, but a summary changes neither, so a stored summary that does
+// not lower it made no progress.
 func UncoveredEvents(sess session.Session) int {
 	if sess == nil {
 		return 0
@@ -435,51 +444,110 @@ func UncoveredEvents(sess session.Session) int {
 }
 
 // uncoverableEvents returns the uncovered events no scoped summary can cover:
-// those sharing their invocation and timestamp with an uncovered event of
-// another branch or isolation scope.
+// those sharing their invocation and microsecond with an event of another
+// branch or isolation scope, and, so that a tool exchange is never split, the
+// uncovered events holding the other half of a call or response among them,
+// together with everything sharing their instant.
 //
-// A hole is keyed by invocation and timestamp, with no branch. A summary of one
-// scope names the other scope's event as a hole, and that hole matches the
-// summary's own event too, so the summary covers neither. Selection counted
-// both as new, chose them again on the next pass, and the runner spent every
-// pass of every turn re-summarizing them while the turns behind them stayed
-// raw. Ties are ordinary: the SQL backend stores microseconds, and parallel
-// nodes of one invocation write events within the same one.
+// A hole is keyed by invocation and timestamp, with no branch, and is matched
+// at microsecond precision. A summary of one scope names the other scope's
+// event as a hole, and that hole matches the summary's own event too, so the
+// summary covers neither. Selection counted both as new, chose them again on
+// the next pass, and the runner spent every pass of every turn re-summarizing
+// them while the turns behind them stayed raw. Ties are ordinary: the SQL
+// backend stores microseconds, and parallel nodes of one invocation write
+// events within the same one. The other scope's event counts even when a
+// summary already covers it, because the new summary still names it.
 //
-// These events stay in the window, so a call or response among them still
-// keeps its pair intact, but they no longer count as new, which lets the
-// window move past them. They stay raw, which is visible rather than lost.
-// Adding the branch to a hole reference would let them be covered, and needs a
-// change to session.EventRef.
-//
-// Only exact ties count. Events in the same microsecond but not at the same
-// instant may or may not fall in one summary's range, and the runner's
-// progress check stops the loop if they do.
+// These events are kept out of every window and stay raw, which is visible
+// rather than lost. Keeping a tied call out while its response was summarized
+// left the call raw with its answer gone, and prompt assembly then drops an
+// unanswered call, so the pair vanished from the prompt; the partner is kept
+// out with it. Adding the branch to a hole reference would let them be
+// covered, and needs a change to session.EventRef.
 func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.Event]bool {
 	type instant struct {
 		invocation string
 		at         int64
 	}
+	instantOf := func(ev *session.Event) instant {
+		return instant{ev.InvocationID, ev.Timestamp.Truncate(refResolution).UnixNano()}
+	}
 	type scopeKey struct{ branch, isolation string }
 	scopes := make(map[instant][]scopeKey)
-	var candidates []*session.Event
+	uncovered := make(map[instant][]*session.Event)
+	// Uncovered events by the obligation IDs they open and close.
+	opens := make(map[string][]*session.Event)
+	closes := make(map[string][]*session.Event)
 	for i, ev := range events {
-		if hasCompaction(ev) || ev.InvocationID == "" || cover.coversAfter(i, ev) {
+		if hasCompaction(ev) || ev.InvocationID == "" {
 			continue
 		}
-		k := instant{ev.InvocationID, ev.Timestamp.UnixNano()}
+		k := instantOf(ev)
 		if s := (scopeKey{ev.Branch, ev.IsolationScope}); !slices.Contains(scopes[k], s) {
 			scopes[k] = append(scopes[k], s)
 		}
-		candidates = append(candidates, ev)
+		if cover.coversAfter(i, ev) {
+			continue
+		}
+		uncovered[k] = append(uncovered[k], ev)
+		for _, id := range obligationIDs(ev) {
+			opens[id] = append(opens[id], ev)
+		}
+		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
+			closes[resp.ID] = append(closes[resp.ID], ev)
+		}
 	}
+
+	var queue []instant
+	for k, s := range scopes {
+		if len(s) > 1 {
+			queue = append(queue, k)
+		}
+	}
+	done := make(map[instant]bool)
 	stuck := make(map[*session.Event]bool)
-	for _, ev := range candidates {
-		if len(scopes[instant{ev.InvocationID, ev.Timestamp.UnixNano()}]) > 1 {
+	for len(queue) > 0 {
+		k := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if done[k] {
+			continue
+		}
+		done[k] = true
+		for _, ev := range uncovered[k] {
 			stuck[ev] = true
+			for _, id := range obligationIDs(ev) {
+				for _, partner := range closes[id] {
+					queue = append(queue, instantOf(partner))
+				}
+			}
+			for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
+				for _, partner := range opens[resp.ID] {
+					queue = append(queue, instantOf(partner))
+				}
+			}
 		}
 	}
 	return stuck
+}
+
+// obligationIDs returns the IDs of the calls and user requests ev opens, the
+// ones a later function response answers. An ID-less call is left out, since
+// nothing can answer it.
+func obligationIDs(ev *session.Event) []string {
+	var out []string
+	for _, call := range utils.FunctionCalls(utils.Content(ev)) {
+		if call.ID != "" {
+			out = append(out, call.ID)
+		}
+	}
+	for id := range ev.Actions.RequestedToolConfirmations {
+		out = append(out, id)
+	}
+	for id := range ev.Actions.RequestedAuthConfigs {
+		out = append(out, id)
+	}
+	return out
 }
 
 // pickScopedWindow returns the events of window that one summary should cover:

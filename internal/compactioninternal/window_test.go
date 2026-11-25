@@ -1312,32 +1312,162 @@ func TestSlidingWindowDrainsBranchesWithOverlap(t *testing.T) {
 }
 
 // TestSlidingWindowMovesPastEventsTiedAcrossScopes pins that two events of one
-// invocation on different branches at the same instant do not stall the
-// window.
+// invocation on different scopes in the same microsecond do not stall the
+// window, and stay out of it along with any tool call or response paired with
+// them.
 //
-// A hole is keyed by invocation and timestamp, so the hole one scope's summary
-// names for the other scope's event matches its own event too, and neither can
-// be covered. Selection kept offering them, so every pass re-summarized the
-// same event and the invocations behind them were never compacted. The SQL
-// backend stores microseconds, so parallel nodes produce such ties.
+// A hole is keyed by invocation and timestamp and matched at microsecond
+// precision, so the hole one scope's summary names for the other scope's event
+// matches its own event too, and neither can be covered. Selection kept
+// offering them, so every pass re-summarized the same event and the
+// invocations behind them were never compacted. The SQL backend stores
+// microseconds, so parallel nodes produce such ties.
 func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 	t.Parallel()
 
-	all := []*session.Event{
-		textEvent("q0", "inv0", 1, "q0"),
-		onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
-		modelTextEvent("a0", "inv0", 2, "a0"),
-		textEvent("q1", "inv1", 3, "q1"),
-		modelTextEvent("r1", "inv1", 4, "r1"),
-		textEvent("q2", "inv2", 5, "q2"),
-		modelTextEvent("r2", "inv2", 6, "r2"),
+	// subMicro is an event at ns nanoseconds past second ts.
+	subMicro := func(ev *session.Event, ts, ns int) *session.Event {
+		ev.Timestamp = at(ts).Add(time.Duration(ns))
+		return ev
 	}
-	chosen, raw := compactPasses(t, all, 1, 0, 8)
-	if diff := cmp.Diff([][]string{{"q0", "a0"}, {"q1", "r1"}, {"q2", "r2"}}, chosen); diff != "" {
-		t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
+	tests := []struct {
+		name       string
+		events     []*session.Event
+		interval   int
+		wantChosen [][]string
+		wantRaw    []string
+	}{
+		{
+			name: "branch tie",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				modelTextEvent("a0", "inv0", 2, "a0"),
+				textEvent("q1", "inv1", 3, "q1"),
+				modelTextEvent("r1", "inv1", 4, "r1"),
+				textEvent("q2", "inv2", 5, "q2"),
+				modelTextEvent("r2", "inv2", 6, "r2"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "r1"}, {"q2", "r2"}},
+			wantRaw:    []string{"n0", "a0"},
+		},
+		{
+			// The tied scope comes first, so a window offering it would pick
+			// it on every pass.
+			name: "tied scope first",
+			events: []*session.Event{
+				onScope(modelTextEvent("n0", "inv0", 1, "node a"), "fan.node_a", ""),
+				textEvent("q0", "inv0", 1, "q0"),
+				modelTextEvent("a0", "inv0", 2, "a0"),
+				textEvent("q1", "inv1", 3, "q1"),
+				modelTextEvent("r1", "inv1", 4, "r1"),
+			},
+			wantChosen: [][]string{{"a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"n0", "q0"},
+		},
+		{
+			name: "isolation scope tie",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(modelTextEvent("n0", "inv0", 2, "task"), "", "task-1"),
+				modelTextEvent("a0", "inv0", 2, "a0"),
+				textEvent("q1", "inv1", 3, "q1"),
+				modelTextEvent("r1", "inv1", 4, "r1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "r1"}},
+			wantRaw:    []string{"n0", "a0"},
+		},
+		{
+			// The in-memory service keeps nanoseconds, so these differ, but
+			// holes match at microseconds and cannot tell them apart.
+			name: "same microsecond",
+			events: []*session.Event{
+				subMicro(textEvent("p0", "inv0", 0, "p0"), 1, 100),
+				subMicro(onScope(modelTextEvent("na0", "inv0", 0, "node a"), "fan.node_a", ""), 1, 300),
+				subMicro(modelTextEvent("ans0", "inv0", 0, "ans0"), 1, 500),
+				textEvent("q1", "inv1", 3, "q1"),
+				modelTextEvent("r1", "inv1", 4, "r1"),
+			},
+			wantChosen: [][]string{{"q1", "r1"}},
+			wantRaw:    []string{"p0", "na0", "ans0"},
+		},
+		{
+			// n0 is appended after the summary that covered its twin a0, so
+			// nothing covers it, and a summary of it would still name a0 as a
+			// hole and so exclude itself.
+			name: "tie with a covered event",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				modelTextEvent("a0", "inv0", 2, "a0"),
+				compactionEvent("s0", 3, 1, 2, "summary of inv0"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				textEvent("q1", "inv1", 4, "q1"),
+				modelTextEvent("r1", "inv1", 5, "r1"),
+			},
+			wantChosen: [][]string{{"q1", "r1"}},
+			wantRaw:    []string{"n0"},
+		},
+		{
+			// Summarizing the response while the tied call stays raw leaves an
+			// unanswered call, which prompt assembly drops.
+			name: "tied call keeps its response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "c1"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "inv0", 3, "c1"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"c0", "n0", "r0"},
+		},
+		{
+			name: "tied response keeps its call",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "c1"),
+				responseEvent("r0", "inv0", 3, "c1"),
+				onScope(modelTextEvent("n0", "inv0", 3, "node a"), "fan.node_a", ""),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"c0", "r0", "n0"},
+		},
+		{
+			// A pending call pins the start of the slice. Offering the tied a1
+			// put it in every later window, so it was summarized again on each
+			// turn and each summary spanned back to it, naming one more hole.
+			name: "behind a pending call",
+			events: []*session.Event{
+				callEvent("pend", "inv0", 1, "c-pending"),
+				textEvent("q1", "inv1", 2, "q1"),
+				onScope(modelTextEvent("n1", "inv1", 3, "node a"), "fan.node_a", ""),
+				modelTextEvent("a1", "inv1", 3, "a1"),
+				textEvent("q2", "inv2", 4, "q2"),
+				modelTextEvent("r2", "inv2", 5, "r2"),
+				textEvent("q3", "inv3", 6, "q3"),
+				modelTextEvent("r3", "inv3", 7, "r3"),
+			},
+			interval:   2,
+			wantChosen: [][]string{{"q1"}, {"q2", "r2"}, {"q3", "r3"}},
+			wantRaw:    []string{"pend", "n1", "a1"},
+		},
 	}
-	// The tied pair stays raw: visible, not lost.
-	if diff := cmp.Diff([]string{"n0", "a0"}, raw); diff != "" {
-		t.Errorf("events left raw mismatch (-want +got):\n%s", diff)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			chosen, raw := compactPasses(t, tt.events, max(1, tt.interval), 0, 8)
+			if diff := cmp.Diff(tt.wantChosen, chosen); diff != "" {
+				t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
+			}
+			// The tied events stay raw: visible, not lost.
+			if diff := cmp.Diff(tt.wantRaw, raw); diff != "" {
+				t.Errorf("events left raw mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

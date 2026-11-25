@@ -299,31 +299,36 @@ func TestSlidingWindowStopsWhenAPassMakesNoProgress(t *testing.T) {
 func TestSlidingWindowMovesPastEventsTiedAcrossBranches(t *testing.T) {
 	t.Parallel()
 
-	summarizer := &recordingSummarizer{summary: "summary"}
-	r, svc := newPassesRunner(t, "llm", nil, &compaction.Config{CompactionInterval: 1, Summarizer: summarizer})
-	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
-	seedSession(t, svc, []*session.Event{
-		seededEvent("q0", "inv0", "user", "", base),
-		seededEvent("n0", "inv0", "node_a", "fan.node_a", base.Add(time.Second)),
-		seededEvent("a0", "inv0", "assistant", "", base.Add(time.Second)),
-	})
+	for _, kind := range []string{"llm", "sequential"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			summarizer := &recordingSummarizer{summary: "summary"}
+			r, svc := newPassesRunner(t, kind, nil, &compaction.Config{CompactionInterval: 1, Summarizer: summarizer})
+			base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+			seedSession(t, svc, []*session.Event{
+				seededEvent("q0", "inv0", "user", "", base),
+				seededEvent("n0", "inv0", "node_a", "fan.node_a", base.Add(time.Second)),
+				seededEvent("a0", "inv0", "assistant", "", base.Add(time.Second)),
+			})
 
-	before := 0
-	for turn := 1; turn <= 3; turn++ {
-		drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText(fmt.Sprintf("q%d", turn), genai.RoleUser), agent.RunConfig{}))
-		calls := summarizer.calls() - before
-		before = summarizer.calls()
-		raw := rawEventsIn(getSession(t, svc, "u", "s"))
-		t.Logf("turn %d: %d summarizer calls, %d raw events", turn, calls, raw)
-		// Turn 1 summarizes the seeded invocation's root events and the turn
-		// itself; later turns only themselves.
-		if want := map[bool]int{true: 2, false: 1}[turn == 1]; calls != want {
-			t.Errorf("turn %d made %d summarizer calls, want %d", turn, calls, want)
-		}
-		// The tied pair stays raw, visible rather than lost; everything else
-		// is summarized.
-		if raw != 2 {
-			t.Errorf("turn %d left %d events raw, want only the 2 tied events", turn, raw)
-		}
+			before := 0
+			for turn := 1; turn <= 3; turn++ {
+				drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText(fmt.Sprintf("q%d", turn), genai.RoleUser), agent.RunConfig{}))
+				calls := summarizer.calls() - before
+				before = summarizer.calls()
+				raw := rawEventsIn(getSession(t, svc, "u", "s"))
+				t.Logf("turn %d: %d summarizer calls, %d raw events", turn, calls, raw)
+				// Turn 1 summarizes the seeded invocation's root question and
+				// the turn itself; later turns only themselves.
+				if want := map[bool]int{true: 2, false: 1}[turn == 1]; calls != want {
+					t.Errorf("turn %d made %d summarizer calls, want %d", turn, calls, want)
+				}
+				// The tied pair stays raw, visible rather than lost; everything
+				// else is summarized.
+				if raw != 2 {
+					t.Errorf("turn %d left %d events raw, want only the 2 tied events", turn, raw)
+				}
+			}
+		})
 	}
 }

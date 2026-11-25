@@ -170,6 +170,11 @@ type Config struct {
 	// At the end of an invocation the runner repeats compaction while each
 	// pass stores a summary that covers something new, up to a small fixed
 	// number of passes, so a backlog drains several windows per invocation.
+	//
+	// Events of one invocation that share a timestamp, at microsecond
+	// precision, across scopes cannot be covered by a scoped summary, so they
+	// and any tool call or response paired with them stay in the prompt
+	// uncompacted.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into
