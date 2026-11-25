@@ -15,15 +15,19 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -416,5 +420,69 @@ func TestSWEdgeFailedTurnIsSummarizedLater(t *testing.T) {
 	t.Logf("summarizer calls %d; failed turn inside a summary: %v", s.callCount(), summarized)
 	if summarized {
 		t.Errorf("the failed turn's unanswered question was summarized by the next successful turn")
+	}
+}
+
+// factEchoModel is a fake summarizer model: it writes a long summary that ends
+// with every planted fact it can see in its prompt, the way a model might put
+// a "Durable facts" section last.
+type factEchoModel struct {
+	padding int
+
+	mu      sync.Mutex
+	prompts []string
+}
+
+func (m *factEchoModel) Name() string { return "fact-echo" }
+
+func (*factEchoModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *factEchoModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	text := strings.Join(contentTexts(req.Contents), "\n")
+	m.mu.Lock()
+	m.prompts = append(m.prompts, text)
+	m.mu.Unlock()
+	summary := padTo("Summary. ", m.padding) + " Durable facts: " + strings.Join(uniqueFacts(text), " ")
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{Content: genai.NewContentFromText(summary, "model")}, nil)
+	}
+}
+
+// TestSWEdgeRollingSummaryTruncatedOnReSummarize: the built-in summarizer caps
+// every rendered part at MaxToolContentChars (2,000 by default), including the
+// previous summary seeded into the window, so a rolling summary longer than
+// that loses its tail on the next pass, and a durable fact listed there is
+// gone for good.
+func TestSWEdgeRollingSummaryTruncatedOnReSummarize(t *testing.T) {
+	t.Parallel()
+	skipUnlessEdgeRepro(t)
+
+	summarizerModel := &factEchoModel{padding: 2500}
+	summ, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: summarizerModel})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+	m := &windowModel{replyLen: 100}
+	r, _ := newCompactionRunner(t, m, &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: summ})
+
+	for i := 1; i <= 8; i++ {
+		text := userText(i, 100, 0)
+		if i == 1 {
+			text = "FACT-1 " + text
+		}
+		if err := swTurn(t, r, "s", text); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+	}
+	summarizerModel.mu.Lock()
+	passes := len(summarizerModel.prompts)
+	summarizerModel.mu.Unlock()
+	kept := strings.Contains(strings.Join(m.last().contents, "\n"), "FACT-1")
+	t.Logf("tail retention with the default summarizer, %d-char summaries ending in a durable-facts list: %d passes; FACT-1 in the last prompt: %v", summarizerModel.padding, passes, kept)
+	if passes < 2 {
+		t.Fatalf("only %d summarizer passes ran, so nothing was re-summarized", passes)
+	}
+	if !kept {
+		t.Errorf("FACT-1 was dropped: the previous summary was cut to 2,000 characters before its durable-facts list when it was re-summarized")
 	}
 }
