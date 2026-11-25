@@ -150,10 +150,17 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 // in stream order: usable, not inverted, not subsumed, with corrections of the
 // same range folded in.
 func survivingRecords(events []*session.Event) []keptRange {
+	return survivingRecordsIn(events, func(*session.Event) bool { return true })
+}
+
+// survivingRecordsIn is survivingRecords judged only among the records keep
+// admits, so subsumption and corrections are decided among the records one
+// prompt applies rather than across the whole session.
+func survivingRecordsIn(events []*session.Event, keep func(*session.Event) bool) []keptRange {
 	var recAt []int
 	var recs []*session.Event
 	for j, ev := range events {
-		if hasCompaction(ev) {
+		if hasCompaction(ev) && keep(ev) {
 			recAt = append(recAt, j)
 			recs = append(recs, ev)
 		}
@@ -489,7 +496,8 @@ func newCoverIndex(events []*session.Event) coverIndex {
 	// model call.
 	//
 	// Subsumption and corrections are judged among records of the same
-	// isolation scope, which is the set prompt assembly compares them in.
+	// isolation scope, because prompt assembly never applies records from two
+	// scopes to one prompt.
 	var recAt []int
 	var recs []*session.Event
 	type scoped struct {
