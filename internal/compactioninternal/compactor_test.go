@@ -689,6 +689,128 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 				textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1"),
 			},
 		},
+		{
+			// inv0's 20 characters of media are already hidden by s0, which the
+			// new range does not contain, so they are not what the window
+			// removes and cannot make it unmeasurable.
+			name: "media an earlier summary already hides is not unmeasured",
+			cfg:  compaction.Config{CompactionInterval: 1, OverlapSize: 1},
+			events: []*session.Event{
+				textEvent("z", "invA", 0, "z"),
+				newEvent("e1", "inv0", 1, "user", &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}}),
+				compactionEvent("s0", 2, 0, 1, "xxxxxx"),
+				textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1"),
+			},
+		},
+		{
+			// The character count sees nothing of a server-side tool call.
+			name: "window holding a server-side tool call compacts",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+				newEvent("c", "inv1", 3, "model", &genai.Part{ToolCall: &genai.ToolCall{ID: "t1", Args: map[string]any{"query": "q"}}}),
+			},
+			wantWindow: []string{"c"},
+		},
+		{
+			// sa, on wf.a, covers the instant both qa and qb sit at and names
+			// qb as a hole. Priced across every branch, the probe record over
+			// that instant evicted sa and counted its 200 characters as
+			// removed.
+			name: "a sibling's summary over the same instant is not counted as removed",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				onBranch("wf.b",
+					textEvent("b0", "inv1", 1, "b0"),
+					compactionEvent("sb0", 2, 1, 1, strings.Repeat("x", 100))),
+				onBranch("wf.a", textEvent("qa", "inv2", 10, "qa")),
+				onBranch("wf.b", textEvent("qb", "inv3", 10, "qb")),
+				onBranch("wf.a", compactionEvent("sa", 11, 10, 10, strings.Repeat("y", 200),
+					session.EventRef{InvocationID: "inv3", Timestamp: at(10)})),
+			),
+		},
+		{
+			// The window is cut at p1, the start of the sub-agent's branch, and
+			// no wider window exists yet. Refusing it would refuse the same
+			// window on every later turn.
+			name: "a window cut at a branch change with nothing wider is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				[]*session.Event{
+					textEvent("e0", "inv0", 1, "q0"),
+					compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+					textEvent("u1", "inv1", 3, "hi"),
+				},
+				onBranch("par.a", modelTextEvent("p1", "inv1", 4, strings.Repeat("a", 500))),
+			),
+			wantWindow: []string{"u1"},
+		},
+		{
+			// Widening through inv2 and inv3 cuts at the same place.
+			name: "a window cut at a branch change that widening does not grow is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				[]*session.Event{
+					textEvent("e0", "inv0", 1, "q0"),
+					compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+					textEvent("u1", "inv1", 3, "hi"),
+				},
+				onBranch("par.a", modelTextEvent("p1", "inv1", 4, strings.Repeat("a", 500))),
+				[]*session.Event{textEvent("u2", "inv2", 5, "hi")},
+				onBranch("par.a", modelTextEvent("p2", "inv2", 6, strings.Repeat("a", 500))),
+				[]*session.Event{textEvent("u3", "inv3", 7, "hi")},
+				onBranch("par.a", modelTextEvent("p3", "inv3", 8, strings.Repeat("a", 500))),
+			),
+			wantWindow: []string{"u1"},
+		},
+		{
+			// inv1's only event left is p1, so the first window ends where inv1
+			// does and is not cut. The next one is cut at u2 and gives [p1]
+			// again, which is what shows widening cannot enlarge it.
+			name: "an uncut window that widening does not grow is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				onBranch("par.a",
+					modelTextEvent("p0", "inv0", 1, "a0"),
+					compactionEvent("sa0", 2, 1, 1, strings.Repeat("x", 300))),
+				[]*session.Event{textEvent("u1", "inv1", 3, "q1")},
+				onBranch("par.a", modelTextEvent("p1", "inv1", 4, strings.Repeat("a", 100))),
+				[]*session.Event{
+					compactionEvent("s1", 5, 3, 3, strings.Repeat("x", 20)),
+					textEvent("u2", "inv2", 6, "q2"),
+				},
+				onBranch("par.a", modelTextEvent("p2", "inv2", 7, strings.Repeat("a", 100))),
+			),
+			wantWindow: []string{"p1"},
+		},
+		{
+			// p1's call is unanswered, so every wider window stops before it.
+			name: "a window cut before a pending call that widening does not grow is summarized",
+			cfg:  compaction.Config{CompactionInterval: 2},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"), modelTextEvent("e2", "inv0", 2, "a0"),
+				compactionEvent("s0", 3, 1, 2, strings.Repeat("x", 10)),
+				textEvent("u1", "inv1", 4, "q1"), callEvent("p1", "inv1", 5, "c-pending"),
+				textEvent("u2", "inv2", 6, strings.Repeat("u", 50)), modelTextEvent("m2", "inv2", 7, strings.Repeat("m", 50)),
+				textEvent("u3", "inv3", 8, strings.Repeat("u", 50)), modelTextEvent("m3", "inv3", 9, strings.Repeat("m", 50)),
+			},
+			wantWindow: []string{"u1"},
+		},
+		{
+			// Through inv2 the window still stops before p1, but inv3 answers
+			// it, so a wider window exists and is the one asked about.
+			name: "a window cut before a call answered later widens past the call",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 10)),
+				textEvent("u1", "inv1", 3, "q1"), callEvent("p1", "inv1", 4, "c1"),
+				textEvent("u2", "inv2", 5, "q2"), modelTextEvent("m2", "inv2", 6, "a2"),
+				responseEvent("r1", "inv3", 7, "c1"), modelTextEvent("m3", "inv3", 8, strings.Repeat("m", 50)),
+			},
+			wantWindow: []string{"u1", "p1", "u2", "m2", "r1", "m3"},
+		},
 	}
 
 	for _, tc := range tests {

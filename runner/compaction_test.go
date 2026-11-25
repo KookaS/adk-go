@@ -31,6 +31,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/telemetry"
@@ -1952,5 +1953,50 @@ func TestSlidingWindowDoesNotPayForSummariesLargerThanTheirWindow(t *testing.T) 
 	}
 	if got >= base {
 		t.Errorf("turn-%d prompt = %d characters, want fewer than the %d with no compaction", turns, got, base)
+	}
+}
+
+// TestSlidingWindowKeepsCompactingUnderAParallelAgent pins that the check a
+// window is larger than the last summary does not stop compaction when the
+// window cannot grow. Under a ParallelAgent the user's event is on the root
+// branch and the sub-agent's reply on its own, so every window is cut at a
+// branch change, and widening it gives the same window again. Refusing it
+// stopped compaction for the rest of the session after the first two
+// summaries.
+func TestSlidingWindowKeepsCompactingUnderAParallelAgent(t *testing.T) {
+	t.Parallel()
+
+	leaf, err := llmagent.New(llmagent.Config{Name: "leaf", Model: &windowModel{replyLen: 100}})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	root, err := parallelagent.New(parallelagent.Config{AgentConfig: agent.Config{Name: "fanout", SubAgents: []agent.Agent{leaf}}})
+	if err != nil {
+		t.Fatalf("parallelagent.New() error = %v", err)
+	}
+	s := &shapedSummarizer{size: 300}
+	svc := session.InMemoryService()
+	r, err := New(Config{
+		AppName:           "compaction_app",
+		Agent:             root,
+		SessionService:    svc,
+		AutoCreateSession: true,
+		Compaction:        &compaction.Config{CompactionInterval: 1, Summarizer: s},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	const turns = 8
+	for i := 1; i <= turns; i++ {
+		if err := swTurn(t, r, "s", userText(i, 100, 0)); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+	}
+
+	// One summary per turn: each turn leaves a root-branch window and a
+	// sub-agent window behind, and neither can be widened past its branch.
+	if got := s.callCount(); got != turns {
+		t.Errorf("summarizer calls = %d after %d turns, want %d", got, turns, turns)
 	}
 }

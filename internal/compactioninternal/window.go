@@ -269,10 +269,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 
 // selectWorthwhileSlidingWindow is [selectSlidingWindow] with a veto: worth,
 // when non-nil, is asked about the window before it is returned, and a window
-// it refuses is widened by one new invocation at a time until worth accepts
-// one or the new invocations run out. rejected reports that worth refused
-// every candidate, which tells the caller compaction was due and declined,
-// rather than not due.
+// it refuses is widened by one new invocation at a time. rejected reports that
+// worth refused the window and nothing was returned, which tells the caller
+// compaction was due and declined, rather than not due.
 //
 // The widening is what keeps a refusal from becoming a stall. The window is
 // capped at interval new invocations and anchored at the oldest one, so a
@@ -280,10 +279,20 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // and refused again, ending sliding-window compaction for the session. The
 // reference implementation does not need this because its window is not
 // capped: it runs to the newest invocation, so it grows on its own after a
-// refusal (adk-python src/google/adk/apps/compaction.py:946). Widening only past
-// a refusal keeps the cap's purpose intact, because worth refuses a window only
-// when it is smaller than a summary already written, so a widened window stops
-// within one invocation of that size.
+// refusal (adk-python src/google/adk/apps/compaction.py:946).
+//
+// A window is refused only while widening can still enlarge it. Its end is not
+// always set by the invocation it runs through: the cut at the first branch or
+// isolation-scope change, or before an unanswered call, holds it where it is
+// however far the end moves, because the start does not move. A short root
+// turn followed by a sub-agent's output on its own branch is the ordinary
+// case. Refusing such a window would refuse the same one on every later turn.
+// So a wider candidate that does not strictly contain the refused one is
+// skipped, and when the largest refused window was cut, or a wider candidate
+// failed to enlarge it, it is returned unvetoed, which is what happens without
+// the veto. A refused window that can
+// still grow comes back as nil, to be retried wider once more invocations
+// arrive. The check therefore holds a window back only while it can grow.
 func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
 		return nil, false
@@ -344,7 +353,8 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	// over a strictly larger window and is more likely to fail again. Capping
 	// makes a retry the same size as the attempt that failed, and drains any
 	// backlog one bounded window per turn. The one exception is a window worth
-	// refuses, which is widened as described on selectWorthwhileSlidingWindow.
+	// refuses, which may be widened as described on
+	// selectWorthwhileSlidingWindow.
 	// The end is the interval-th invocation that still needs summarizing, not
 	// the interval-th invocation outright.
 	//
@@ -395,8 +405,10 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	// where a paused run reuses its invocation ID, as well as by a
 	// late-resuming invocation, and it did not recover when the tool answered.
 	//
-	// windowThrough is that window ending with invocation endID.
-	windowThrough := func(endID string) []*session.Event {
+	// windowThrough is that window ending with invocation endID. cut reports
+	// that the scope or open-call trim shortened it, so a later end might not
+	// enlarge it.
+	windowThrough := func(endID string) (window []*session.Event, cut bool) {
 		endPos := position[endID]
 		first, last := -1, -1
 		for i, ev := range events {
@@ -415,10 +427,10 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 			}
 		}
 		if first < 0 || last < first {
-			return nil
+			return nil, false
 		}
 
-		window := make([]*session.Event, 0, last-first+1)
+		window = make([]*session.Event, 0, last-first+1)
 		for off, ev := range events[first : last+1] {
 			// Prior summaries are bookkeeping rather than conversation, and an
 			// event a summary already stands in for is not re-summarized unless
@@ -436,29 +448,64 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		// multi-agent session routinely spans branches, and summarizing across one
 		// would fold a sub-agent's content into a summary visible to the parent,
 		// defeating the filters that keep those separate.
+		untrimmed := len(window)
 		window = trimToOneScope(window)
 
 		if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
-			return trimmed
+			return trimmed, len(trimmed) != untrimmed
 		}
-		return skipBlockedHead(window)
+		window = skipBlockedHead(window)
+		return window, len(window) != untrimmed
 	}
 
-	rejected := false
+	// pinned reports that the largest refused window may never be enlarged:
+	// it was cut, or a wider candidate already failed to enlarge it. A branch
+	// cut stays where it is, and the call a window stopped before may never be
+	// answered, so refusing a pinned window could refuse it on every later
+	// turn.
+	var refused []*session.Event
+	pinned := false
 	for k := interval - 1; k < len(newPositions); k++ {
-		window := windowThrough(order[newPositions[k]])
+		window, cut := windowThrough(order[newPositions[k]])
 		if len(window) == 0 {
 			if k == interval-1 {
 				return nil, false
 			}
 			continue
 		}
+		// A wider candidate that does not enlarge the refused window is not
+		// asked again, since it would only be refused again. A later one still
+		// can, once the call the window stopped before is answered.
+		if refused != nil && !strictlyContains(window, refused) {
+			pinned = true
+			continue
+		}
 		if worth == nil || worth(window) {
 			return window, false
 		}
-		rejected = true
+		refused, pinned = window, cut
 	}
-	return nil, rejected
+	if pinned {
+		return refused, false
+	}
+	return nil, refused != nil
+}
+
+// strictlyContains reports whether outer holds every event of inner and more.
+func strictlyContains(outer, inner []*session.Event) bool {
+	if len(outer) <= len(inner) {
+		return false
+	}
+	in := make(map[*session.Event]bool, len(outer))
+	for _, ev := range outer {
+		in[ev] = true
+	}
+	for _, ev := range inner {
+		if !in[ev] {
+			return false
+		}
+	}
+	return true
 }
 
 // trimToOneScope cuts the window at the first event whose branch or isolation

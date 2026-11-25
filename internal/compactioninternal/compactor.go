@@ -74,7 +74,7 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 	events := collect(sess)
 	window, rejected := selectWorthwhileSlidingWindow(events, cfg.CompactionInterval, cfg.OverlapSize, worthSummarizing(events))
 	if rejected {
-		traceDeclined(ctx, cfg, sess, telemetry.CompactionTriggerSlidingWindow, "no window is larger than the last summary, so summarizing one would not shrink the prompt")
+		traceDeclinedFor(ctx, cfg, sess, invocationID, telemetry.CompactionTriggerSlidingWindow, "no window is larger than the last summary, so summarizing one would not shrink the prompt")
 	}
 	if len(window) == 0 {
 		return nil, noop, nil
@@ -106,12 +106,16 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 //
 // The last summary is taken from the window's own branch and isolation scope,
 // which is the summary prompt assembly would show beside it; a sibling's is
-// another conversation.
+// another conversation. The window is priced over that scope's events alone
+// for the same reason: across every branch, the probe record could evict a
+// sibling's summary over the same instant and count it as removed.
 //
-// Sizes are prompt characters as [EstimateTokensFromContents] counts them. A
-// window holding a part that count cannot see, such as inline data or a file,
-// always passes: its size is unknown, and refusing would turn an under-count
-// into a lost compaction.
+// Sizes are prompt characters as [EstimateTokensFromContents] counts them.
+// When an event the window would remove from the prompt holds a part that
+// count cannot see, such as inline data, a file or a server-side tool call,
+// the window always passes: its size is unknown, and refusing would turn an
+// under-count into a lost compaction. Events an earlier summary already hides
+// are not asked, since removing them again changes nothing.
 //
 // adk-python applies the same test as _is_range_worth_compacting
 // (src/google/adk/apps/compaction.py:447, called at :986 for the sliding
@@ -119,10 +123,10 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 // whole root scope; this measures what the token estimate measures and scopes
 // to the window's branch, so a workflow's branches do not judge each other.
 func worthSummarizing(events []*session.Event) func([]*session.Event) bool {
-	before := -1
 	return func(window []*session.Event) bool {
-		latest := LatestCompactionEventInScope(events, window[0].Branch, window[0].IsolationScope)
-		if !HasUsableSummary(latest) || hasUnmeasuredPart(window) {
+		branch, isolation := window[0].Branch, window[0].IsolationScope
+		latest := LatestCompactionEventInScope(events, branch, isolation)
+		if !HasUsableSummary(latest) {
 			return true
 		}
 		// The empty-content record the window would become, so prompt assembly
@@ -134,12 +138,34 @@ func worthSummarizing(events []*session.Event) func([]*session.Event) bool {
 		if err != nil {
 			return true
 		}
-		if before < 0 {
-			before = promptChars(Apply(events))
+		scoped := make([]*session.Event, 0, len(events)+1)
+		for _, ev := range events {
+			if ev.Branch == branch && ev.IsolationScope == isolation {
+				scoped = append(scoped, ev)
+			}
 		}
-		after := promptChars(Apply(append(slices.Clip(events), rec))) - len(placeholder)
-		return before-after > contentChars([]*genai.Content{latest.Actions.Compaction.CompactedContent})
+		before := Apply(scoped)
+		after := Apply(append(scoped, rec))
+		if hasUnmeasuredPart(removed(before, after)) {
+			return true
+		}
+		return promptChars(before)-(promptChars(after)-len(placeholder)) > contentChars([]*genai.Content{latest.Actions.Compaction.CompactedContent})
 	}
+}
+
+// removed returns the events of before that after no longer holds.
+func removed(before, after []*session.Event) []*session.Event {
+	kept := make(map[*session.Event]bool, len(after))
+	for _, ev := range after {
+		kept[ev] = true
+	}
+	var out []*session.Event
+	for _, ev := range before {
+		if !kept[ev] {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 // promptChars is the size of the contents events would put in a prompt.
@@ -160,7 +186,8 @@ func hasUnmeasuredPart(events []*session.Event) bool {
 			continue
 		}
 		for _, p := range c.Parts {
-			if p != nil && (p.InlineData != nil || p.FileData != nil || p.ExecutableCode != nil || p.CodeExecutionResult != nil) {
+			if p != nil && (p.InlineData != nil || p.FileData != nil || p.ExecutableCode != nil || p.CodeExecutionResult != nil ||
+				p.ToolCall != nil || p.ToolResponse != nil) {
 				return true
 			}
 		}

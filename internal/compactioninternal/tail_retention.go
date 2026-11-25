@@ -516,9 +516,20 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 // otherwise looked identical to a healthy idle session while the prompt kept
 // growing on every turn.
 func traceDeclined(ctx context.Context, cfg *compaction.Config, sess session.Session, trigger, reason string) {
+	traceDeclinedFor(ctx, cfg, sess, "", trigger, reason)
+}
+
+// traceDeclinedFor is [traceDeclined] for a caller that knows which invocation
+// the decline belongs to. The newest invocation in the session is another one
+// when invocations run concurrently. An empty invocationID falls back to the
+// newest, as it does for [summarizeTraced].
+func traceDeclinedFor(ctx context.Context, cfg *compaction.Config, sess session.Session, invocationID, trigger, reason string) {
+	if invocationID == "" {
+		invocationID = latestInvocationID(sess)
+	}
 	id := ""
 	if sess != nil {
 		id = sess.ID()
 	}
-	telemetry.TraceCompactionDeclined(ctx, spanParams(cfg, id, latestInvocationID(sess), trigger, 0), reason)
+	telemetry.TraceCompactionDeclined(ctx, spanParams(cfg, id, invocationID, trigger, 0), reason)
 }

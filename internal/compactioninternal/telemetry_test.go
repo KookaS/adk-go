@@ -848,3 +848,32 @@ func TestSlidingWindowRecordsASkippedWindow(t *testing.T) {
 		t.Errorf("trigger = %q, want %q", trigger, telemetry.CompactionTriggerSlidingWindow)
 	}
 }
+
+// TestSlidingWindowDeclineCarriesTheTriggeringInvocation pins that a refused
+// window's decline span names the invocation that asked for the compaction,
+// not the newest one in the session, which is another when invocations run
+// concurrently.
+func TestSlidingWindowDeclineCarriesTheTriggeringInvocation(t *testing.T) {
+	exp := spanRecorder(t)
+
+	events := []*session.Event{
+		textEvent("e1", "inv0", 1, "q0"),
+		compactionEvent("s0", 2, 1, 1, "a summary longer than the turn after it"),
+		textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1"),
+		textEvent("e", "inv2", 5, "q2"),
+	}
+	cfg := &compaction.Config{CompactionInterval: 1, Summarizer: &fakeSummarizer{summary: "sum"}}
+
+	got, finish, err := SlidingWindow(context.Background(), cfg, &staticSession{events: events}, "inv1")
+	finish(err, "")
+	if err != nil || got != nil {
+		t.Fatalf("SlidingWindow() = (%v, %v), want (nil, nil)", got, err)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1 decline", len(spans))
+	}
+	if got := attrs(spans[0].Attributes)["gcp.vertex.agent.invocation_id"].AsString(); got != "inv1" {
+		t.Errorf("invocation_id = %q, want the invocation passed in (%q)", got, "inv1")
+	}
+}
