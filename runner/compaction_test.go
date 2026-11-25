@@ -1916,3 +1916,41 @@ func TestBeforeRunPluginCannotPlantACompactionRecord(t *testing.T) {
 		}
 	}
 }
+
+// TestSlidingWindowDoesNotPayForSummariesLargerThanTheirWindow pins the check
+// that a window is larger than the last summary before the summarizer is
+// called. Each turn here is 200 characters and each summary 300, so
+// summarizing one turn at a time makes every compaction grow the prompt.
+// Refused windows widen to two turns, which the summary does shrink.
+func TestSlidingWindowDoesNotPayForSummariesLargerThanTheirWindow(t *testing.T) {
+	t.Parallel()
+
+	compacted := &windowModel{replyLen: 100}
+	plain := &windowModel{replyLen: 100}
+	s := &shapedSummarizer{size: 300}
+	rc, svc := newCompactionRunner(t, compacted, &compaction.Config{CompactionInterval: 1, Summarizer: s})
+	rp, _ := newCompactionRunner(t, plain, nil)
+
+	const turns = 20
+	for i := 1; i <= turns; i++ {
+		text := userText(i, 100, 0)
+		if err := swTurn(t, rc, "s", text); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+		if err := swTurn(t, rp, "s", text); err != nil {
+			t.Fatalf("turn %d (no compaction): %v", i, err)
+		}
+	}
+	got, base := compacted.last().chars, plain.last().chars
+	t.Logf("turn %d: %d summarizer calls, %d stored summaries, prompt %d chars against %d with no compaction",
+		turns, s.callCount(), len(compactionEventsIn(getSession(t, svc, "u", "s"))), got, base)
+
+	// The first turn compacts with no evidence; after that every second turn
+	// does, once two turns outweigh the last summary.
+	if want := turns / 2; s.callCount() != want {
+		t.Errorf("summarizer calls = %d, want %d", s.callCount(), want)
+	}
+	if got >= base {
+		t.Errorf("turn-%d prompt = %d characters, want fewer than the %d with no compaction", turns, got, base)
+	}
+}

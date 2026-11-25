@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -549,5 +551,167 @@ func TestSnapshotCarriesAttachmentPayloads(t *testing.T) {
 
 	if diff := cmp.Diff(part, snap[0].LLMResponse.Content.Parts[0]); diff != "" {
 		t.Errorf("snapshot dropped attachment content (-want +got):\n%s", diff)
+	}
+}
+
+// TestSlidingWindowSkipsWindowNotLargerThanLastSummary pins the check that a
+// window is worth summarizing: the characters it would remove from the prompt
+// have to exceed the size of the last summary in its scope, or the summarizer
+// is not called at all.
+func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
+	t.Parallel()
+
+	onBranch := func(branch string, evs ...*session.Event) []*session.Event {
+		for _, ev := range evs {
+			ev.Branch = branch
+		}
+		return evs
+	}
+	// One compacted invocation, inv0 at t1-t2, then one new invocation, inv1
+	// at t4-t5, whose window is "q1"+"a1": 4 characters.
+	afterSummary := func(summary string) []*session.Event {
+		return []*session.Event{
+			textEvent("e1", "inv0", 1, "q0"), modelTextEvent("e2", "inv0", 2, "a0"),
+			compactionEvent("s0", 3, 1, 2, summary),
+			textEvent("c", "inv1", 4, "q1"), modelTextEvent("d", "inv1", 5, "a1"),
+		}
+	}
+
+	tests := []struct {
+		name       string
+		cfg        compaction.Config
+		events     []*session.Event
+		wantWindow []string // nil means the summarizer must not be called
+	}{
+		{
+			name: "no earlier summary compacts however small the window",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "q"), modelTextEvent("b", "inv1", 2, "a"),
+			},
+			wantWindow: []string{"a", "b"},
+		},
+		{
+			name:   "earlier summary larger than the window skips",
+			cfg:    compaction.Config{CompactionInterval: 1},
+			events: afterSummary(strings.Repeat("x", 20)),
+		},
+		{
+			name:   "earlier summary the same size as the window skips",
+			cfg:    compaction.Config{CompactionInterval: 1},
+			events: afterSummary("wxyz"),
+		},
+		{
+			name:       "earlier summary smaller than the window compacts",
+			cfg:        compaction.Config{CompactionInterval: 1},
+			events:     afterSummary("xyz"),
+			wantWindow: []string{"c", "d"},
+		},
+		{
+			// Capped at one invocation, the window would be refused on every
+			// later turn for good. Widening it is what lets compaction resume.
+			name: "refused window widens until it is larger than the summary",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: append(afterSummary("xxxxxx"),
+				textEvent("e", "inv2", 6, "q2"), modelTextEvent("f", "inv2", 7, "a2")),
+			wantWindow: []string{"c", "d", "e", "f"},
+		},
+		{
+			// inv1 is one unanswered call, so its window is empty. That is not
+			// a refusal, and widening it would summarize past the cap.
+			name: "an empty window is not widened",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				callEvent("c", "inv1", 1, "call1"),
+				textEvent("e", "inv2", 2, "q2"), modelTextEvent("f", "inv2", 3, "a2"),
+			},
+		},
+		{
+			// The character count cannot see an image, so it cannot tell that
+			// the window is large.
+			name: "window holding inline data compacts",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+				newEvent("c", "inv1", 3, "user", &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}}),
+			},
+			wantWindow: []string{"c"},
+		},
+		{
+			name: "a sibling branch's summary is not evidence",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: append(onBranch("other",
+				textEvent("o1", "invO", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20))),
+				textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1")),
+			wantWindow: []string{"c", "d"},
+		},
+		{
+			// The newest summary in the session is the sibling's one character;
+			// the one beside this window is twenty.
+			name: "the window's own branch summary is read, not the newest",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				[]*session.Event{
+					textEvent("e1", "inv0", 1, "q0"),
+					compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+				},
+				onBranch("other",
+					textEvent("o1", "invO", 3, "q"),
+					compactionEvent("s1", 4, 3, 3, "x")),
+				[]*session.Event{textEvent("c", "inv1", 5, "q1"), modelTextEvent("d", "inv1", 6, "a1")},
+			),
+		},
+		{
+			// Overlap pulls inv0 back, so the new range contains s0's and
+			// replaces it: what it removes is s0 (6) plus the new turn (4), not
+			// the 6 characters of window text.
+			name: "overlap counts the summary the window supersedes",
+			cfg:  compaction.Config{CompactionInterval: 1, OverlapSize: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q"), modelTextEvent("e2", "inv0", 2, "a"),
+				compactionEvent("s0", 3, 1, 2, "xxxxxx"),
+				textEvent("c", "inv1", 4, "q1"), modelTextEvent("d", "inv1", 5, "a1"),
+			},
+			wantWindow: []string{"e1", "e2", "c", "d"},
+		},
+		{
+			// s0 also covers invA, so the new range does not contain it and it
+			// stays in the prompt. inv0's 20 characters are hidden already, and
+			// re-covering them removes nothing.
+			name: "overlap does not count events already summarized",
+			cfg:  compaction.Config{CompactionInterval: 1, OverlapSize: 1},
+			events: []*session.Event{
+				textEvent("z", "invA", 0, "z"),
+				textEvent("e1", "inv0", 1, strings.Repeat("q", 20)),
+				compactionEvent("s0", 2, 0, 1, "xxxxxx"),
+				textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1"),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &fakeSummarizer{summary: "sum"}
+			cfg := tc.cfg
+			cfg.Summarizer = s
+
+			got, err := slidingWindowStored(context.Background(), &cfg, &staticSession{events: tc.events})
+			if err != nil {
+				t.Fatalf("slidingWindowStored() error = %v", err)
+			}
+			var gotWindow []string
+			if len(s.windows) > 0 {
+				gotWindow = s.windows[0]
+			}
+			if diff := cmp.Diff(tc.wantWindow, gotWindow); diff != "" {
+				t.Errorf("summarizer window mismatch (-want +got):\n%s", diff)
+			}
+			if wantSummary := tc.wantWindow != nil; (got != nil) != wantSummary {
+				t.Errorf("slidingWindowStored() returned event = %t, want %t", got != nil, wantSummary)
+			}
+		})
 	}
 }

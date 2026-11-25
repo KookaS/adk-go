@@ -159,10 +159,18 @@ type Config struct {
 	// once fully represented in the session's events, triggers a sliding-window
 	// compaction. Zero, the default, disables sliding-window compaction.
 	//
-	// It also bounds the window: one compaction covers at most this many new
-	// invocations, so enabling compaction on a session that already has a long
+	// It also bounds the window: one compaction covers this many new
+	// invocations, with the exception below, so enabling compaction on a session that already has a long
 	// history drains the backlog a window at a time rather than summarizing all
 	// of it in one call.
+	//
+	// A window is summarized only when it would remove more from the prompt
+	// than the last summary written for its branch is long, since that summary
+	// is the best guess at how long this one will be. A window that falls short
+	// is extended one invocation at a time until it does not, so a summarizer
+	// whose summaries outgrow a few turns compacts less often instead of
+	// growing the prompt. The first summary on a branch has nothing to be
+	// compared with and is always written.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

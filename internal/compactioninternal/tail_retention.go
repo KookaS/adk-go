@@ -148,6 +148,15 @@ func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, nil
 	}
 
+	// adk-python asks _is_range_worth_compacting here too
+	// (src/google/adk/apps/compaction.py:790); the sliding window's copy of it
+	// is worthSummarizing. It is deliberately not applied here, because it
+	// cannot refuse the summary it exists to refuse. The window is seeded with
+	// the previous summary, which the new one supersedes, so what it would
+	// remove is that summary plus at least one raw event, and the test, "more
+	// than the previous summary", passes whenever the window holds anything,
+	// however verbose the summarizer. All it could add is a refusal in corner
+	// cases, on the one strategy that bounds the prompt.
 	summary, finish, err := summarizeTraced(ctx, cfg, sess, scope.InvocationID, telemetry.CompactionTriggerTokenThreshold, window)
 	if err != nil {
 		// The gate is closed here rather than on the Finish callback, because
@@ -301,6 +310,16 @@ func promptTokenCount(events []*session.Event, scope TurnScope, estimate TokenCo
 // estimate, and is consulted only until the first model response reports a real
 // prompt token count.
 func EstimateTokensFromContents(contents []*genai.Content) int {
+	chars := contentChars(contents)
+	if chars <= 0 {
+		return 0
+	}
+	return chars / charsPerToken
+}
+
+// contentChars is the character count behind [EstimateTokensFromContents]:
+// text, plus the name and JSON arguments or payload of tool traffic.
+func contentChars(contents []*genai.Content) int {
 	chars := 0
 	for _, content := range contents {
 		if content == nil {
@@ -323,10 +342,7 @@ func EstimateTokensFromContents(contents []*genai.Content) int {
 			}
 		}
 	}
-	if chars <= 0 {
-		return 0
-	}
-	return chars / charsPerToken
+	return chars
 }
 
 // selectTailRetentionWindow returns the events a tail-retention compaction

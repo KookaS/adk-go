@@ -814,3 +814,37 @@ type usageReportingFailer struct {
 func (f *usageReportingFailer) SummarizeEvents(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
 	return compaction.SummarizeResult{Usage: f.usage}, errors.New(`summarizer stopped before finishing (finish reason "MAX_TOKENS"), so the summary is incomplete`)
 }
+
+// TestSlidingWindowRecordsASkippedWindow pins that a window refused for being
+// no larger than the last summary is recorded as a decline. The interval was
+// reached, so staying silent would look like a session with nothing to do.
+func TestSlidingWindowRecordsASkippedWindow(t *testing.T) {
+	exp := spanRecorder(t)
+
+	events := []*session.Event{
+		textEvent("e1", "inv0", 1, "q0"),
+		compactionEvent("s0", 2, 1, 1, "a summary longer than the turn after it"),
+		textEvent("c", "inv1", 3, "q1"), modelTextEvent("d", "inv1", 4, "a1"),
+	}
+	s := &fakeSummarizer{summary: "sum"}
+	cfg := &compaction.Config{CompactionInterval: 1, Summarizer: s}
+
+	got, err := slidingWindowStored(context.Background(), cfg, &staticSession{events: events})
+	if err != nil || got != nil {
+		t.Fatalf("slidingWindowStored() = (%v, %v), want (nil, nil)", got, err)
+	}
+	if s.calls != 0 {
+		t.Errorf("summarizer called %d times, want 0", s.calls)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1 decline", len(spans))
+	}
+	a := attrs(spans[0].Attributes)
+	if reason := a["gen_ai.compaction.declined"].AsString(); reason == "" {
+		t.Error("the span does not carry a decline reason")
+	}
+	if trigger := a["gen_ai.compaction.trigger"].AsString(); trigger != telemetry.CompactionTriggerSlidingWindow {
+		t.Errorf("trigger = %q, want %q", trigger, telemetry.CompactionTriggerSlidingWindow)
+	}
+}

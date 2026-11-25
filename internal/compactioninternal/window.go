@@ -263,8 +263,30 @@ func isSubsumedAmong(i int, rng *session.EventCompaction, at []int, recs []*sess
 // nil comes back when fewer than interval new invocations exist, or when the
 // slice has no self-contained prefix left after trimming.
 func selectSlidingWindow(events []*session.Event, interval, overlap int) []*session.Event {
+	window, _ := selectWorthwhileSlidingWindow(events, interval, overlap, nil)
+	return window
+}
+
+// selectWorthwhileSlidingWindow is [selectSlidingWindow] with a veto: worth,
+// when non-nil, is asked about the window before it is returned, and a window
+// it refuses is widened by one new invocation at a time until worth accepts
+// one or the new invocations run out. rejected reports that worth refused
+// every candidate, which tells the caller compaction was due and declined,
+// rather than not due.
+//
+// The widening is what keeps a refusal from becoming a stall. The window is
+// capped at interval new invocations and anchored at the oldest one, so a
+// refused window would otherwise be recomputed identically on every later turn
+// and refused again, ending sliding-window compaction for the session. The
+// reference implementation does not need this because its window is not
+// capped: it runs to the newest invocation, so it grows on its own after a
+// refusal (adk-python src/google/adk/apps/compaction.py:946). Widening only past
+// a refusal keeps the cap's purpose intact, because worth refuses a window only
+// when it is smaller than a summary already written, so a widened window stops
+// within one invocation of that size.
+func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
-		return nil
+		return nil, false
 	}
 
 	// Invocations in first-seen order, and whether each still holds anything no
@@ -308,7 +330,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		}
 	}
 	if firstNew < 0 || newCount < interval {
-		return nil
+		return nil, false
 	}
 
 	// Cover at most interval new invocations, rather than running to the end of
@@ -321,7 +343,8 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	// error records nothing, so the next turn recomputes from the same start
 	// over a strictly larger window and is more likely to fail again. Capping
 	// makes a retry the same size as the attempt that failed, and drains any
-	// backlog one bounded window per turn.
+	// backlog one bounded window per turn. The one exception is a window worth
+	// refuses, which is widened as described on selectWorthwhileSlidingWindow.
 	// The end is the interval-th invocation that still needs summarizing, not
 	// the interval-th invocation outright.
 	//
@@ -337,7 +360,6 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		}
 	}
 	startID := order[max(0, firstNew-overlap)]
-	endID := order[newPositions[min(len(newPositions)-1, interval-1)]]
 
 	// Where each invocation sits in the sequence, so an already-summarized
 	// event can be told apart from one deliberately pulled back by overlap.
@@ -372,51 +394,71 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	// "nothing to do yet". Reached by an ordinary pending tool confirmation,
 	// where a paused run reuses its invocation ID, as well as by a
 	// late-resuming invocation, and it did not recover when the tool answered.
-	endPos := position[endID]
-	first, last := -1, -1
-	for i, ev := range events {
-		if hasCompaction(ev) || staleAt(i, ev) {
-			continue
+	//
+	// windowThrough is that window ending with invocation endID.
+	windowThrough := func(endID string) []*session.Event {
+		endPos := position[endID]
+		first, last := -1, -1
+		for i, ev := range events {
+			if hasCompaction(ev) || staleAt(i, ev) {
+				continue
+			}
+			pos, known := position[ev.InvocationID]
+			if !known {
+				continue
+			}
+			if first < 0 && pos >= position[startID] {
+				first = i
+			}
+			if pos <= endPos {
+				last = i
+			}
 		}
-		pos, known := position[ev.InvocationID]
-		if !known {
-			continue
+		if first < 0 || last < first {
+			return nil
 		}
-		if first < 0 && pos >= position[startID] {
-			first = i
+
+		window := make([]*session.Event, 0, last-first+1)
+		for off, ev := range events[first : last+1] {
+			// Prior summaries are bookkeeping rather than conversation, and an
+			// event a summary already stands in for is not re-summarized unless
+			// overlap asked for it. Summaries themselves are never re-summarized,
+			// so a sliding-window compaction is a constant-factor reduction rather
+			// than a bound; tail retention is what bounds prompt growth.
+			if hasCompaction(ev) || staleAt(first+off, ev) {
+				continue
+			}
+			window = append(window, ev)
 		}
-		if pos <= endPos {
-			last = i
+
+		// A summary inherits the branch and isolation scope of what it covers, so
+		// the window has to be homogeneous in both. A contiguous slice of a
+		// multi-agent session routinely spans branches, and summarizing across one
+		// would fold a sub-agent's content into a summary visible to the parent,
+		// defeating the filters that keep those separate.
+		window = trimToOneScope(window)
+
+		if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
+			return trimmed
 		}
-	}
-	if first < 0 || last < first {
-		return nil
+		return skipBlockedHead(window)
 	}
 
-	window := make([]*session.Event, 0, last-first+1)
-	for off, ev := range events[first : last+1] {
-		// Prior summaries are bookkeeping rather than conversation, and an
-		// event a summary already stands in for is not re-summarized unless
-		// overlap asked for it. Summaries themselves are never re-summarized,
-		// so a sliding-window compaction is a constant-factor reduction rather
-		// than a bound; tail retention is what bounds prompt growth.
-		if hasCompaction(ev) || staleAt(first+off, ev) {
+	rejected := false
+	for k := interval - 1; k < len(newPositions); k++ {
+		window := windowThrough(order[newPositions[k]])
+		if len(window) == 0 {
+			if k == interval-1 {
+				return nil, false
+			}
 			continue
 		}
-		window = append(window, ev)
+		if worth == nil || worth(window) {
+			return window, false
+		}
+		rejected = true
 	}
-
-	// A summary inherits the branch and isolation scope of what it covers, so
-	// the window has to be homogeneous in both. A contiguous slice of a
-	// multi-agent session routinely spans branches, and summarizing across one
-	// would fold a sub-agent's content into a summary visible to the parent,
-	// defeating the filters that keep those separate.
-	window = trimToOneScope(window)
-
-	if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
-		return trimmed
-	}
-	return skipBlockedHead(window)
+	return nil, rejected
 }
 
 // trimToOneScope cuts the window at the first event whose branch or isolation

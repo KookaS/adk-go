@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -71,7 +72,10 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 	}
 
 	events := collect(sess)
-	window := selectSlidingWindow(events, cfg.CompactionInterval, cfg.OverlapSize)
+	window, rejected := selectWorthwhileSlidingWindow(events, cfg.CompactionInterval, cfg.OverlapSize, worthSummarizing(events))
+	if rejected {
+		traceDeclined(ctx, cfg, sess, telemetry.CompactionTriggerSlidingWindow, "no window is larger than the last summary, so summarizing one would not shrink the prompt")
+	}
 	if len(window) == 0 {
 		return nil, noop, nil
 	}
@@ -81,6 +85,87 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, fmt.Errorf("sliding-window summarization failed: %w", err)
 	}
 	return summary, finish, nil
+}
+
+// worthSummarizing returns the test a sliding window has to pass before the
+// summarizer is paid to replace it: the characters it would remove from the
+// prompt must exceed the size of the last summary written for its branch and
+// isolation scope.
+//
+// A summary's size is not known until it has been paid for, and output length
+// is a property of the summarizer, so the last summary it wrote is the only
+// evidence available in advance. Without the test a summarizer whose summaries
+// outgrow their windows made every compaction grow the prompt it exists to
+// shrink. A window with no earlier summary in its scope always passes, because
+// there is no evidence yet, which is also why the first oversized summary still
+// lands.
+//
+// The test runs before the summarizer rather than on what it returns, because
+// refusing a written summary leaves the trigger where it was and the next turn
+// would pay for the same call again.
+//
+// The last summary is taken from the window's own branch and isolation scope,
+// which is the summary prompt assembly would show beside it; a sibling's is
+// another conversation.
+//
+// Sizes are prompt characters as [EstimateTokensFromContents] counts them. A
+// window holding a part that count cannot see, such as inline data or a file,
+// always passes: its size is unknown, and refusing would turn an under-count
+// into a lost compaction.
+//
+// adk-python applies the same test as _is_range_worth_compacting
+// (src/google/adk/apps/compaction.py:447, called at :986 for the sliding
+// window). It measures serialized JSON and takes the latest summary in the
+// whole root scope; this measures what the token estimate measures and scopes
+// to the window's branch, so a workflow's branches do not judge each other.
+func worthSummarizing(events []*session.Event) func([]*session.Event) bool {
+	before := -1
+	return func(window []*session.Event) bool {
+		latest := LatestCompactionEventInScope(events, window[0].Branch, window[0].IsolationScope)
+		if !HasUsableSummary(latest) || hasUnmeasuredPart(window) {
+			return true
+		}
+		// The empty-content record the window would become, so prompt assembly
+		// prices exactly the range and holes the real summary will have,
+		// including any earlier summary it subsumes. Its placeholder text is
+		// subtracted back out below.
+		const placeholder = "."
+		rec, err := newSummaryEvent(window, events, genai.NewContentFromText(placeholder, "model"), nil)
+		if err != nil {
+			return true
+		}
+		if before < 0 {
+			before = promptChars(Apply(events))
+		}
+		after := promptChars(Apply(append(slices.Clip(events), rec))) - len(placeholder)
+		return before-after > contentChars([]*genai.Content{latest.Actions.Compaction.CompactedContent})
+	}
+}
+
+// promptChars is the size of the contents events would put in a prompt.
+func promptChars(events []*session.Event) int {
+	contents := make([]*genai.Content, 0, len(events))
+	for _, ev := range events {
+		contents = append(contents, utils.Content(ev))
+	}
+	return contentChars(contents)
+}
+
+// hasUnmeasuredPart reports whether any event carries a part [contentChars]
+// does not count.
+func hasUnmeasuredPart(events []*session.Event) bool {
+	for _, ev := range events {
+		c := utils.Content(ev)
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p != nil && (p.InlineData != nil || p.FileData != nil || p.ExecutableCode != nil || p.CodeExecutionResult != nil) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Finish reports what became of a summary and closes its span.
