@@ -1158,3 +1158,67 @@ func TestSelectionSkipsASubsumedRecordItsHolesDoNotCover(t *testing.T) {
 		}
 	}
 }
+
+// TestCoverIndexReadsOnlyTheEventsOwnIsolationScope pins that selection asks
+// whether an event is covered only of records in the event's isolation scope.
+//
+// Prompt assembly filters on exact isolation scope before it applies any
+// record, so it compares records, and drops events, only within one scope.
+// Selection has to give the same answer, or an event raw in its own prompt is
+// read as covered and offered to no window again.
+func TestCoverIndexReadsOnlyTheEventsOwnIsolationScope(t *testing.T) {
+	t.Parallel()
+
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   bool
+	}{
+		{
+			// An unscoped record's range takes in x, as a fold over an
+			// unscoped summary does, but task-b's prompt never applies it.
+			name: "a record in another scope does not cover the event",
+			events: []*session.Event{
+				inB(textEvent("x", "inv-x", 2, "task-b event")),
+				compactionEvent("u", 10, 1, 9, "unscoped summary"),
+			},
+			want: false,
+		},
+		{
+			// u would subsume rb if they were compared, but no prompt holds
+			// both, so task-b's prompt keeps rb and it still covers x.
+			name: "a record in another scope does not subsume the event's record",
+			events: []*session.Event{
+				inB(textEvent("x", "inv-x", 2, "task-b event")),
+				inB(compactionEvent("rb", 3, 2, 2, "task-b summary")),
+				compactionEvent("u", 10, 1, 9, "unscoped summary"),
+			},
+			want: true,
+		},
+		{
+			// u shares rb's range and text, which is what a correction looks
+			// like, but it is in another scope. Grouping them would move rb's
+			// position back to u's, ahead of x, and stop rb covering it.
+			name: "a record in another scope is not a correction of the event's record",
+			events: []*session.Event{
+				compactionEvent("u", 3, 1, 3, "same summary"),
+				inB(textEvent("x", "inv-x", 2, "task-b event")),
+				inB(compactionEvent("rb", 4, 1, 3, "same summary")),
+			},
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			i := slices.IndexFunc(tc.events, func(ev *session.Event) bool { return ev.ID == "x" })
+			if got := newCoverIndex(tc.events).coversAfter(i, tc.events[i]); got != tc.want {
+				t.Errorf("coversAfter(x) = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

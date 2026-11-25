@@ -505,7 +505,7 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 		// cannot subsume it and both summaries stay. So the record is not
 		// folded: it stays in the prompt as its own summary, and the events it
 		// covers that fall inside the new range are named as holes of the new
-		// record, since no seed represents them.
+		// record, unless another folded seed covers them.
 		if k.rng != rec.Actions.Compaction {
 			continue
 		}
@@ -575,9 +575,12 @@ func dropUnsummarizedClaims(events []*session.Event, folds []keptRange, inWindow
 // surviving record's: an event landing between the original record and its
 // correction that the correction does not name is raw today too.
 //
-// An event in another isolation scope is never in the same prompt as the
-// record, since prompt assembly filters on exact isolation scope before it
-// applies any record, so covering it loses nothing.
+// An event in another isolation scope is skipped. Prompt assembly filters on
+// exact isolation scope before it applies any record, so the event never shares
+// a prompt with the record or the one folding it, and selection reads it only
+// against records of its own scope (coverIndex), so its own scope still offers
+// it. Covering it by range therefore neither drops it nor stops it being
+// compacted.
 func claimsUnsummarized(events []*session.Event, self int, folds []keptRange, inWindow map[*session.Event]struct{}) bool {
 	k := folds[self]
 	scope := events[k.src].IsolationScope

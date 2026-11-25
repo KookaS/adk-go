@@ -1434,7 +1434,8 @@ func TestTailRetentionDoesNotFoldOverAnEventBetweenARecordAndItsCorrection(t *te
 //
 // The window is drawn only from the turn's own scope, so the seed filter is
 // the one place a record from another scope is kept out. Folding SB in would
-// put task-b's content into a task-a summary.
+// make SB the window's first element, so the new record would take task-b's
+// scope and put task-a's content into a task-b summary.
 func TestTailRetentionDoesNotSeedFromAnotherIsolationScope(t *testing.T) {
 	t.Parallel()
 
@@ -1492,24 +1493,32 @@ func TestTailRetentionFoldsARecordWhoseStragglerAnotherFoldCovers(t *testing.T) 
 
 // TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope pins that an
 // event from another isolation scope inside a record's range does not keep the
-// record out of the fold.
+// record out of the fold, and that the event stays compactable in its own
+// scope afterwards.
 //
 // Prompt assembly filters on exact isolation scope before applying any record,
-// so x never shares a prompt with s1 or the record that folds it, and covering
-// it by range loses nothing.
+// so x never shares a prompt with s1 or the record that folds it. The new
+// record covers x by range, and task-b's prompt does not apply it, so x is raw
+// there; task-b's selection must therefore still offer x. Reading the unscoped
+// record as covering x left it raw in task-b's prompt and offered to no window,
+// for good.
 func TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope(t *testing.T) {
 	t.Parallel()
 
-	x := textEvent("x", "inv-x", 2, "another scope's event")
-	x.IsolationScope = "task-b"
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
 	events := []*session.Event{
 		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
 		compactionEvent("s1", 4, 1, 3, "summary one"),
-		x,
+		inB(textEvent("x", "inv-x", 2, "another scope's event")),
 		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
 		compactionEvent("s2", 7, 5, 6, "summary two"),
 		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
 		textEvent("g", "inv4", 10, "q4"),
+		inB(textEvent("b1", "invB1", 11, "B one")), inB(modelTextEvent("b2", "invB1", 12, "B two")),
+		inB(textEvent("b3", "invB2", 13, "B three")),
 	}
 
 	window := selectTailRetentionWindow(events, 1, TurnScope{})
@@ -1522,20 +1531,74 @@ func TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope(t *testing.T) {
 	}
 	summary.ID, summary.Timestamp = "t", at(100)
 	all := append(slices.Clone(events), summary)
-	inScope := func(scope string) []*session.Event {
-		var out []*session.Event
-		for _, ev := range all {
-			if ev.IsolationScope == scope {
-				out = append(out, ev)
-			}
+	var unscoped []*session.Event
+	for _, ev := range all {
+		if ev.IsolationScope == "" {
+			unscoped = append(unscoped, ev)
 		}
-		return out
 	}
-	if diff := cmp.Diff([]string{"t", "g"}, ids(Apply(inScope("")))); diff != "" {
+	if diff := cmp.Diff([]string{"t", "g"}, ids(Apply(unscoped))); diff != "" {
 		t.Errorf("unscoped prompt after the fold (-want +got):\n%s", diff)
 	}
-	if diff := cmp.Diff([]string{"x"}, ids(Apply(inScope("task-b")))); diff != "" {
-		t.Errorf("task-b prompt after the fold (-want +got):\n%s", diff)
+	got := ids(selectTailRetentionWindow(all, 1, TurnScope{IsolationScope: "task-b"}))
+	if diff := cmp.Diff([]string{"x", "b1", "b2"}, got); diff != "" {
+		t.Errorf("task-b window after the fold (-want +got):\n%s\nx is raw in task-b's prompt, so task-b must still offer it", diff)
+	}
+}
+
+// TestTailRetentionDoesNotTreatAnEarlierFoldAsCoveringAStraggler pins that a
+// folded record represents a straggler only when it sits after it in the
+// stream.
+//
+// y, the live question, is stored after both s1 and s2 and stamped inside both
+// ranges, so neither summarized it and it is raw today. Reading s2's range by
+// time alone would let each record vouch for the other, fold both, and drop y.
+func TestTailRetentionDoesNotTreatAnEarlierFoldAsCoveringAStraggler(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 2, 6, "summary two", excl("inv1", 3)),
+		textEvent("y", "inv-live", 2, "the question being answered"),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		textEvent("g", "inv4", 10, "q4"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{InvocationID: "inv-live"})
+	_, got := foldAndApply(t, events, window)
+	if diff := cmp.Diff([]string{"s1", "s2", "y", "t", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s\nwant y raw: nothing summarized it", diff)
+	}
+}
+
+// TestTailRetentionDoesNotFoldOverAStragglerInItsOwnIsolationScope pins that
+// the straggler scan compares against the record's own isolation scope, not
+// the unscoped one.
+//
+// Every event is in task-a. x, the live question, lands after s1 inside its
+// range. Scanning for unscoped stragglers would skip x, fold s1, and drop x.
+func TestTailRetentionDoesNotFoldOverAStragglerInItsOwnIsolationScope(t *testing.T) {
+	t.Parallel()
+
+	in := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-a"
+		return ev
+	}
+	events := []*session.Event{
+		in(textEvent("a", "inv1", 1, "q1")), in(modelTextEvent("b", "inv1", 3, "a1")),
+		in(compactionEvent("s1", 4, 1, 3, "summary one")),
+		in(textEvent("x", "inv-live", 2, "the question being answered")),
+		in(textEvent("c", "inv2", 5, "q2")), in(modelTextEvent("d", "inv2", 6, "a2")),
+		in(textEvent("e", "inv3", 8, "q3")), in(modelTextEvent("f", "inv3", 9, "a3")),
+		in(textEvent("g", "inv4", 10, "q4")),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{InvocationID: "inv-live", IsolationScope: "task-a"})
+	_, got := foldAndApply(t, events, window)
+	if !slices.Contains(got, "x") {
+		t.Errorf("prompt after the fold = %v, want x raw: nothing summarized it", got)
 	}
 }
 

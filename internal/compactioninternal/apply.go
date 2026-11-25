@@ -467,9 +467,17 @@ func excludes(rng *session.EventCompaction, ev *session.Event) bool {
 // call in a session that only ever grows: 8,000 events took 214ms and 16,000
 // took 1.18s, of which 78% was this scan. Records are a small fraction of a
 // session, so indexing them once makes it linear in events and negligible.
+//
+// An event is only ever read against records of its own isolation scope.
+// Prompt assembly filters on exact isolation scope before it applies any
+// record, so a record from another scope never drops an event, and selection
+// has to agree. Reading every record let one scope's summary, folded over
+// another scope's event by range, mark that event covered for its own scope's
+// selectors while its own prompt still held it raw, so it was never compacted.
 type coverIndex struct {
-	at   []int
-	rngs []*session.EventCompaction
+	at     []int
+	rngs   []*session.EventCompaction
+	scopes []string
 }
 
 func newCoverIndex(events []*session.Event) coverIndex {
@@ -479,17 +487,33 @@ func newCoverIndex(events []*session.Event) coverIndex {
 	// rescanning the events made index construction cost records times events:
 	// 8,000 events with 400 records took 17ms, on a path that runs before every
 	// model call.
+	//
+	// Subsumption and corrections are judged among records of the same
+	// isolation scope, which is the set prompt assembly compares them in.
 	var recAt []int
 	var recs []*session.Event
+	type scoped struct {
+		at   []int
+		recs []*session.Event
+	}
+	byScope := make(map[string]*scoped)
 	for j, ev := range events {
 		if hasCompaction(ev) {
 			recAt = append(recAt, j)
 			recs = append(recs, ev)
+			g := byScope[ev.IsolationScope]
+			if g == nil {
+				g = &scoped{}
+				byScope[ev.IsolationScope] = g
+			}
+			g.at = append(g.at, j)
+			g.recs = append(g.recs, ev)
 		}
 	}
 
 	var idx coverIndex
 	for k, ev := range recs {
+		peers := byScope[ev.IsolationScope]
 		// Superseded records are skipped, because prompt assembly skips them
 		// too and the two have to agree about what is covered.
 		//
@@ -502,7 +526,7 @@ func newCoverIndex(events []*session.Event) coverIndex {
 		// not be summarized either, which puts it outside the bound tail
 		// retention exists to enforce, permanently, one event per lost append
 		// race.
-		if isSubsumedAmong(recAt[k], ev.Actions.Compaction, recAt, recs) {
+		if isSubsumedAmong(recAt[k], ev.Actions.Compaction, peers.at, peers.recs) {
 			continue
 		}
 		// Contentless records are skipped for the same reason, and this is the
@@ -518,9 +542,10 @@ func newCoverIndex(events []*session.Event) coverIndex {
 		if !HasUsableSummary(ev) {
 			continue
 		}
-		pos, folded := foldCorrections(recAt[k], ev.Actions.Compaction, recAt, recs)
+		pos, folded := foldCorrections(recAt[k], ev.Actions.Compaction, peers.at, peers.recs)
 		idx.at = append(idx.at, pos)
 		idx.rngs = append(idx.rngs, folded)
+		idx.scopes = append(idx.scopes, ev.IsolationScope)
 	}
 	return idx
 }
@@ -592,8 +617,8 @@ func foldCorrections(i int, rng *session.EventCompaction, at []int, recs []*sess
 	return earliest, &merged
 }
 
-// coversAfter reports whether a record later in the stream than i stands in for
-// the event at index i.
+// coversAfter reports whether a record later in the stream than i, in the
+// event's own isolation scope, stands in for the event at index i.
 //
 // Only a record appearing later counts, matching coveredBy and therefore
 // matching what prompt assembly actually drops. A summary never stands in for
@@ -603,7 +628,7 @@ func foldCorrections(i int, rng *session.EventCompaction, at []int, recs []*sess
 // by the next range without ever having been summarized.
 func (c coverIndex) coversAfter(i int, ev *session.Event) bool {
 	for k, at := range c.at {
-		if at <= i {
+		if at <= i || c.scopes[k] != ev.IsolationScope {
 			continue
 		}
 		if inRange(ev, c.rngs[k]) {

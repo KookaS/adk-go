@@ -1113,3 +1113,31 @@ func TestWindowNeverEndsBetweenACallAndItsResponse(t *testing.T) {
 		t.Errorf("window %v keeps one of two events sharing a timestamp, so the other is covered but not summarized", ids(got))
 	}
 }
+
+// TestSlidingWindowOffersAnEventAnotherScopesRecordCovers pins that the sliding
+// window still offers an event whose timestamp falls inside a record from
+// another isolation scope.
+//
+// u is what a tail-retention fold over an unscoped summary leaves behind: a
+// range that takes in x, from task-b, with no hole for it. task-b's prompt
+// never applies u, so x is raw there, and the sliding window is the only other
+// strategy that could compact it.
+func TestSlidingWindowOffersAnEventAnotherScopesRecordCovers(t *testing.T) {
+	t.Parallel()
+
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		inB(textEvent("x", "inv-x", 2, "task-b event")),
+		compactionEvent("u", 4, 1, 3, "unscoped summary"),
+		inB(textEvent("b1", "invB1", 5, "B one")), inB(modelTextEvent("b2", "invB1", 6, "B two")),
+	}
+
+	got := ids(selectSlidingWindow(events, 1, 0))
+	if diff := cmp.Diff([]string{"x"}, got); diff != "" {
+		t.Errorf("window (-want +got):\n%s\nx is raw in task-b's prompt, so the sliding window must offer it", diff)
+	}
+}
