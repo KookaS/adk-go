@@ -26,11 +26,14 @@
 // Sliding window replaces each group of invocations with one summary, but by
 // default summaries are never themselves re-summarized. Prompt size therefore
 // still grows with conversation length, at a reduced constant factor rather
-// than being bounded.
+// than being bounded. A long enough session stops fitting the model's context
+// window, and from then on every turn fails. A failed turn does not compact,
+// so the session does not recover by itself.
 //
 // Tail retention is what bounds it: each new summary is seeded with the
 // previous one, so history stays as a single rolling summary plus a raw tail.
-// An agent that needs a genuine ceiling on prompt size should enable it.
+// An agent that needs a genuine ceiling on prompt size should enable it, or
+// set MaxSummaryTokens alongside the sliding window.
 //
 // A sliding window can be bounded too, by setting MaxSummaryTokens. Once the
 // summaries of one branch hold more than that many tokens, the next window
