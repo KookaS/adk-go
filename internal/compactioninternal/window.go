@@ -376,9 +376,10 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	for off, ev := range events[first : last+1] {
 		// Prior summaries are bookkeeping rather than conversation, and an
 		// event a summary already stands in for is not re-summarized unless
-		// overlap asked for it. Summaries themselves are never re-summarized,
-		// so a sliding-window compaction is a constant-factor reduction rather
-		// than a bound; tail retention is what bounds prompt growth.
+		// overlap asked for it. Summaries are not re-summarized here, so on
+		// its own a sliding-window compaction is a constant-factor reduction
+		// rather than a bound; withFoldedChain rolls the summaries up when
+		// MaxSummaryTokens asks for a bound.
 		if hasCompaction(ev) || staleAt(first+off, ev) {
 			continue
 		}
@@ -396,6 +397,79 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		return trimmed
 	}
 	return skipBlockedHead(window)
+}
+
+// withFoldedChain returns window with the summaries already standing in its
+// branch and isolation scope prepended, when together they hold more than
+// budget estimated tokens, so the summary built from it rolls the chain up
+// into one. Otherwise, or when budget is zero, window comes back unchanged.
+//
+// The fold rides on a window that is being summarized anyway rather than
+// running as a pass of its own. The chain only grows when a window is
+// summarized, so folding at that moment bounds it without spending an extra
+// summarizer call, where a separate pass would double the calls on every turn
+// that folds.
+//
+// The seeds are tail retention's (rollingSeeds), so the fold leaves out the
+// same summaries tail retention does: one a correction disagrees with, and one
+// whose range holds an event stored after it that the window does not
+// summarize. Folding either would let the new record cover an event nothing
+// described. A summary left out stays in the prompt beside the new record and
+// is not counted against budget, since this fold cannot remove it. Events
+// inside the merged range that no seed covers, a sibling branch's turns or a
+// pending call left raw, are recorded as holes by newSummaryEvent and stay
+// raw. When it folds, window events a summary already covers, which overlap
+// pulls back, are left to that summary rather than summarized a second time.
+//
+// adk-python's sliding window never re-summarizes a summary (compaction.py,
+// the filter on events_to_compact in _run_compaction_for_sliding_window_config);
+// only its token-threshold path seeds the latest compaction. With the sliding
+// window alone its chain is unbounded. This diverges on purpose and only when
+// asked: a session that outgrows the model window fails every later turn, and
+// a failed turn skips compaction, so the chain is not something it can recover
+// from on its own.
+func withFoldedChain(events, window []*session.Event, budget int) []*session.Event {
+	if budget <= 0 || len(window) == 0 {
+		return window
+	}
+	// One record set for the whole fold: the records the window's branch and
+	// isolation scope can see, which are the ones the prompt showing the window
+	// applies, and the set selection judges the window's events against
+	// (ownScopeCover). Which summaries survive to be seeded, how corrections
+	// group, whether a seed claims an unsummarized event, and which window
+	// events a record already covers are all answered from this set and nothing
+	// else, as in selectTailRetentionWindow.
+	scope := TurnScope{Branch: window[0].Branch, IsolationScope: window[0].IsolationScope}
+	turn := recordsIn(events, scope.visible)
+
+	// An event a record in the set already covers, which overlap pulls back on
+	// purpose, is represented by that record: by its seed when it folds, by the
+	// record itself when it stays. Keeping it raw as well would hand the
+	// summarizer the same events twice, once inside a seed and once raw.
+	cover := newCoverIndexIn(turn)
+	pos := make(map[*session.Event]int, len(events))
+	for i, ev := range events {
+		pos[ev] = i
+	}
+	raw := make([]*session.Event, 0, len(window))
+	for _, ev := range window {
+		if !cover.coversAfter(pos[ev], ev) {
+			raw = append(raw, ev)
+		}
+	}
+	if len(raw) == 0 {
+		return window
+	}
+
+	seeds := rollingSeeds(events, raw, scope, turn)
+	contents := make([]*genai.Content, 0, len(seeds))
+	for _, seed := range seeds {
+		contents = append(contents, seed.LLMResponse.Content)
+	}
+	if EstimateTokensFromContents(contents) <= budget {
+		return window
+	}
+	return append(seeds, raw...)
 }
 
 // trimToOneScope cuts the window at the first event whose branch or isolation
