@@ -79,13 +79,20 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	// its events. It could not be done while coverage was the interval itself,
 	// because stretching the interval past the window's own endpoints would
 	// swallow events that were never summarized.
-	start, end := events[0].Timestamp, events[0].Timestamp
+	//
+	// A rolled-up summary contributes its whole range rather than the one
+	// timestamp its seed carries. The seed sits at the start of that range, so
+	// counting only the seed let a window whose raw events all precede the
+	// rolled-up summary's end produce a record narrower than it: the new record
+	// then could not subsume the old one, and both reached the prompt.
+	start, end := spanOf(events[0])
 	for _, ev := range events[1:] {
-		if ev.Timestamp.Before(start) {
-			start = ev.Timestamp
+		lo, hi := spanOf(ev)
+		if lo.Before(start) {
+			start = lo
 		}
-		if ev.Timestamp.After(end) {
-			end = ev.Timestamp
+		if hi.After(end) {
+			end = hi
 		}
 	}
 
@@ -224,6 +231,15 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 		},
 		LLMResponse: model.LLMResponse{UsageMetadata: usage},
 	}, nil
+}
+
+// spanOf returns the instants a window element stands for: the range of a
+// rolled-up summary, or an ordinary event's own timestamp.
+func spanOf(ev *session.Event) (time.Time, time.Time) {
+	if rng := ev.Actions.Compaction; rng != nil {
+		return rng.StartTimestamp, rng.EndTimestamp
+	}
+	return ev.Timestamp, ev.Timestamp
 }
 
 // hasProse reports whether c carries at least one prose part.

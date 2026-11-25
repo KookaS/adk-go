@@ -362,6 +362,9 @@ func TestConfigValidate(t *testing.T) {
 		{name: "negative retention size", cfg: &compaction.Config{TokenThreshold: 1, EventRetentionSize: -1}, wantErr: true},
 		{name: "overlap without interval", cfg: &compaction.Config{OverlapSize: 2, TokenThreshold: 10}, wantErr: true},
 		{name: "retention without threshold", cfg: &compaction.Config{EventRetentionSize: 2, CompactionInterval: 1}, wantErr: true},
+		{name: "summary budget with sliding window", cfg: &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: 500}},
+		{name: "negative summary budget", cfg: &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: -1}, wantErr: true},
+		{name: "summary budget without interval", cfg: &compaction.Config{MaxSummaryTokens: 500, TokenThreshold: 10, EventRetentionSize: 1}, wantErr: true},
 	}
 
 	for _, tc := range tests {

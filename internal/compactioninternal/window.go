@@ -397,9 +397,10 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	for off, ev := range events[first : last+1] {
 		// Prior summaries are bookkeeping rather than conversation, and an
 		// event a summary already stands in for is not re-summarized unless
-		// overlap asked for it. Summaries themselves are never re-summarized,
-		// so a sliding-window compaction is a constant-factor reduction rather
-		// than a bound; tail retention is what bounds prompt growth.
+		// overlap asked for it. Summaries are not re-summarized here, so on
+		// its own a sliding-window compaction is a constant-factor reduction
+		// rather than a bound; withFoldedChain rolls the summaries up when
+		// MaxSummaryTokens asks for a bound.
 		if hasCompaction(ev) || staleAt(first+off, ev) {
 			continue
 		}
@@ -417,6 +418,77 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		return trimmed
 	}
 	return skipBlockedHead(window)
+}
+
+// withFoldedChain returns window with the summaries already standing in its
+// branch and isolation scope prepended, when together they hold more than
+// budget estimated tokens, so the summary built from it rolls the whole chain
+// up into one. Otherwise, or when budget is zero, window comes back unchanged.
+//
+// The fold rides on a window that is being summarized anyway rather than
+// running as a pass of its own. The chain only grows when a window is
+// summarized, so folding at that moment bounds it without spending an extra
+// summarizer call, where a separate pass would double the calls on every turn
+// that folds.
+//
+// Each summary is seeded the way tail retention seeds its previous one, under
+// its own identity and spanning its own range, so the new record covers every
+// range in the chain and subsumes each member at prompt-build time. Events
+// inside the merged range that no member covered, a sibling branch's turns or
+// a pending call left raw, are recorded as holes by newSummaryEvent and stay
+// raw.
+//
+// adk-python never re-summarizes a sliding-window summary (compaction.py, the
+// filter on events_to_compact in _run_compaction_for_sliding_window_config),
+// so its chain is unbounded too. This diverges on purpose and only when asked:
+// a session that outgrows the model window fails every later turn, and a
+// failed turn skips compaction, so the chain is not something it can recover
+// from on its own.
+func withFoldedChain(events, window []*session.Event, budget int) []*session.Event {
+	if budget <= 0 || len(window) == 0 {
+		return window
+	}
+	chain := chainInScope(events, window[0].Branch, window[0].IsolationScope)
+	tokens := 0
+	for _, seed := range chain {
+		tokens += EstimateTokensFromContents([]*genai.Content{seed.LLMResponse.Content})
+	}
+	if tokens <= budget {
+		return window
+	}
+	return append(chain, window...)
+}
+
+// chainInScope returns a seed for every summary that prompt assembly would
+// materialize for the given branch and isolation scope, in stream order.
+//
+// A summary another one subsumes is left out, because assembly leaves it out
+// too. Each seed carries the hole union of its correction group, the range
+// assembly actually honors: seeding the bare record would let a straggler that
+// only its correction names read as covered by the chain, and the merged
+// record would then span it with nothing describing it.
+func chainInScope(events []*session.Event, branch, isolationScope string) []*session.Event {
+	var at []int
+	var recs []*session.Event
+	for j, ev := range events {
+		if hasCompaction(ev) {
+			at = append(at, j)
+			recs = append(recs, ev)
+		}
+	}
+	var chain []*session.Event
+	for k, ev := range recs {
+		if ev.Branch != branch || ev.IsolationScope != isolationScope || !HasUsableSummary(ev) {
+			continue
+		}
+		rng := ev.Actions.Compaction
+		if rng.EndTimestamp.Before(rng.StartTimestamp) || isSubsumedAmong(at[k], rng, at, recs) {
+			continue
+		}
+		_, folded := foldCorrections(at[k], rng, at, recs)
+		chain = append(chain, summarySeed(ev, folded))
+	}
+	return chain
 }
 
 // trimToOneScope cuts the window at the first event whose branch or isolation

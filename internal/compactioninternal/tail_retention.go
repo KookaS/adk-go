@@ -458,15 +458,30 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		return window
 	}
 
-	// Seed the window with the previous summary, timestamped at the start of
-	// the range it covered. The new compaction therefore spans a strictly wider
-	// range, which subsumes the old one at prompt-build time.
-	//
-	// The seed carries the previous summary's branch and isolation scope. It
-	// stands in for events that had them, and leaving the scope empty would
-	// make every summary built on top of it universally visible.
-	prev := latest.Actions.Compaction
-	seed := &session.Event{
+	// Seed the window with the previous summary. The new compaction therefore
+	// spans a strictly wider range, which subsumes the old one at prompt-build
+	// time.
+	seed := summarySeed(latest, latest.Actions.Compaction)
+	if seed.Branch != window[0].Branch || seed.IsolationScope != window[0].IsolationScope {
+		// The rolling summary belongs to a different scope than the window that
+		// would extend it. Compact the window on its own rather than merging
+		// across the boundary.
+		return window
+	}
+	return append([]*session.Event{seed}, window...)
+}
+
+// summarySeed returns the window element that stands for the stored summary rec
+// when a new summary is built on top of it, with rng as the range it covers.
+//
+// The seed is timestamped at the start of that range, so the new compaction
+// spans at least as wide a range as the one it rolls up.
+//
+// The seed carries the summary's branch and isolation scope. It stands in for
+// events that had them, and leaving the scope empty would make every summary
+// built on top of it universally visible.
+func summarySeed(rec *session.Event, rng *session.EventCompaction) *session.Event {
+	return &session.Event{
 		// Labeled as the previous summary rather than left anonymous. Without
 		// it the seed is indistinguishable from an ordinary model turn, so the
 		// transcript renders a summary as if the agent had said it, and nothing
@@ -475,21 +490,14 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		// of it inherits everything it stood for and supersedes it cleanly.
 		// A synthetic ID here would leave the old record covering events the
 		// new one does not, and both would materialize into the same prompt.
-		ID:             latest.ID,
+		ID:             rec.ID,
 		Author:         "model",
-		Timestamp:      prev.StartTimestamp,
-		Branch:         latest.Branch,
-		IsolationScope: latest.IsolationScope,
-		LLMResponse:    model.LLMResponse{Content: prev.CompactedContent},
-		Actions:        session.EventActions{Compaction: prev},
+		Timestamp:      rng.StartTimestamp,
+		Branch:         rec.Branch,
+		IsolationScope: rec.IsolationScope,
+		LLMResponse:    model.LLMResponse{Content: rng.CompactedContent},
+		Actions:        session.EventActions{Compaction: rng},
 	}
-	if seed.Branch != window[0].Branch || seed.IsolationScope != window[0].IsolationScope {
-		// The rolling summary belongs to a different scope than the window that
-		// would extend it. Compact the window on its own rather than merging
-		// across the boundary.
-		return window
-	}
-	return append([]*session.Event{seed}, window...)
 }
 
 // traceDeclined records a compaction that was triggered but could not run.
