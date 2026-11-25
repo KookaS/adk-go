@@ -285,6 +285,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	var order []string
 	isNew := make(map[string]bool)
 	cover := newCoverIndex(events)
+	stuck := uncoverableEvents(events, cover)
 	for i, ev := range events {
 		if hasCompaction(ev) || ev.InvocationID == "" {
 			continue
@@ -293,7 +294,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 			order = append(order, ev.InvocationID)
 			isNew[ev.InvocationID] = false
 		}
-		if !cover.coversAfter(i, ev) {
+		if !cover.coversAfter(i, ev) && !stuck[ev] {
 			isNew[ev.InvocationID] = true
 		}
 	}
@@ -408,11 +409,77 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 			continue
 		}
 		window = append(window, ev)
-		if !cover.coversAfter(first+off, ev) {
+		if !cover.coversAfter(first+off, ev) && !stuck[ev] {
 			uncovered[ev] = true
 		}
 	}
 	return pickScopedWindow(window, uncovered)
+}
+
+// UncoveredEvents counts the events of sess that no stored summary stands in
+// for, by the same rule selection uses. A stored summary that does not lower it
+// made no progress.
+func UncoveredEvents(sess session.Session) int {
+	if sess == nil {
+		return 0
+	}
+	events := collect(sess)
+	cover := newCoverIndex(events)
+	n := 0
+	for i, ev := range events {
+		if !hasCompaction(ev) && !cover.coversAfter(i, ev) {
+			n++
+		}
+	}
+	return n
+}
+
+// uncoverableEvents returns the uncovered events no scoped summary can cover:
+// those sharing their invocation and timestamp with an uncovered event of
+// another branch or isolation scope.
+//
+// A hole is keyed by invocation and timestamp, with no branch. A summary of one
+// scope names the other scope's event as a hole, and that hole matches the
+// summary's own event too, so the summary covers neither. Selection counted
+// both as new, chose them again on the next pass, and the runner spent every
+// pass of every turn re-summarizing them while the turns behind them stayed
+// raw. Ties are ordinary: the SQL backend stores microseconds, and parallel
+// nodes of one invocation write events within the same one.
+//
+// These events stay in the window, so a call or response among them still
+// keeps its pair intact, but they no longer count as new, which lets the
+// window move past them. They stay raw, which is visible rather than lost.
+// Adding the branch to a hole reference would let them be covered, and needs a
+// change to session.EventRef.
+//
+// Only exact ties count. Events in the same microsecond but not at the same
+// instant may or may not fall in one summary's range, and the runner's
+// progress check stops the loop if they do.
+func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.Event]bool {
+	type instant struct {
+		invocation string
+		at         int64
+	}
+	type scopeKey struct{ branch, isolation string }
+	scopes := make(map[instant][]scopeKey)
+	var candidates []*session.Event
+	for i, ev := range events {
+		if hasCompaction(ev) || ev.InvocationID == "" || cover.coversAfter(i, ev) {
+			continue
+		}
+		k := instant{ev.InvocationID, ev.Timestamp.UnixNano()}
+		if s := (scopeKey{ev.Branch, ev.IsolationScope}); !slices.Contains(scopes[k], s) {
+			scopes[k] = append(scopes[k], s)
+		}
+		candidates = append(candidates, ev)
+	}
+	stuck := make(map[*session.Event]bool)
+	for _, ev := range candidates {
+		if len(scopes[instant{ev.InvocationID, ev.Timestamp.UnixNano()}]) > 1 {
+			stuck[ev] = true
+		}
+	}
+	return stuck
 }
 
 // pickScopedWindow returns the events of window that one summary should cover:
@@ -465,10 +532,12 @@ func pickScopedWindow(window []*session.Event, uncovered map[*session.Event]bool
 		// A prefix can stop inside the overlap, before the first uncovered
 		// event, when that event opens a call nothing has answered. That head
 		// is blocked as surely as an empty prefix, so it gets the same step
-		// past it.
+		// past it, and the step keeps going past any tail that again holds
+		// only overlap, such as a finished tool exchange before the blocked
+		// call.
 		run := longestSelfContainedPrefix(scoped)
 		if !hasUncovered(run) {
-			run = skipBlockedHead(scoped)
+			run = skipBlockedHeadUntil(scoped, hasUncovered)
 		}
 		if hasUncovered(run) {
 			return run
@@ -520,6 +589,12 @@ func trimToOneScope(window []*session.Event) []*session.Event {
 // nil still comes back when nothing after the blockage is self-contained
 // either.
 func skipBlockedHead(window []*session.Event) []*session.Event {
+	return skipBlockedHeadUntil(window, nil)
+}
+
+// skipBlockedHeadUntil is [skipBlockedHead] returning the first tail accept
+// approves rather than the first usable one. A nil accept approves any.
+func skipBlockedHeadUntil(window []*session.Event, accept func([]*session.Event) bool) []*session.Event {
 	for start := 1; start < len(window); start++ {
 		// Resume just after an event that changed the set of open obligations,
 		// so the scan is over boundaries that matter rather than every offset.
@@ -545,6 +620,9 @@ func skipBlockedHead(window []*session.Event) []*session.Event {
 			continue
 		}
 		if answersAnyOf(tail, openCallIDs(window[:start])) {
+			continue
+		}
+		if accept != nil && !accept(tail) {
 			continue
 		}
 		return tail

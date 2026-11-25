@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/compactioninternal"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -93,7 +94,7 @@ func rawEventsIn(sess session.Session) int {
 // turn, so a turn spanning three scopes left more uncovered events behind
 // than one summary removed. Measured over 40 turns at interval 2: 39 summaries
 // and 136 raw events left, against 0 for the same agents on one branch, and a
-// root prompt of 17,741 characters against 2,014.
+// root prompt of 6,444 characters against 710.
 func TestSlidingWindowKeepsUpWithParallelBranches(t *testing.T) {
 	t.Parallel()
 
@@ -122,6 +123,15 @@ func TestSlidingWindowKeepsUpWithParallelBranches(t *testing.T) {
 		"parallel nodes: %d calls, %d raw events left (at most %d), root prompt %d chars",
 		turns, interval, plain.calls(), plainRaw, plainPrompt, fanned.calls(), fannedRaw, maxRaw, fannedPrompt)
 
+	// One branch: one summary per interval and nothing left raw, since 40
+	// turns is a whole number of intervals.
+	if want := turns / interval; plain.calls() != want {
+		t.Errorf("one branch: %d summarizer calls over %d turns, want %d", plain.calls(), turns, want)
+	}
+	if plainRaw != 0 {
+		t.Errorf("one branch: %d events left raw, want 0", plainRaw)
+	}
+
 	// What a single-branch agent leaves raw: at most one interval of turns
 	// waiting for the next compaction.
 	if limit := interval * eventsPerTurn; maxRaw > limit {
@@ -147,43 +157,113 @@ func TestSlidingWindowKeepsUpWithParallelBranches(t *testing.T) {
 	}
 }
 
+// seedSession creates session "s" for user "u" holding events, so a test can
+// start from history the runner did not write.
+func seedSession(t *testing.T, svc session.Service, events []*session.Event) {
+	t.Helper()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "compaction_app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		if err := svc.AppendEvent(t.Context(), resp.Session, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// seededEvent is a text event from author, written by the user when author is
+// "user" and by the model otherwise.
+func seededEvent(id, invocationID, author, branch string, at time.Time) *session.Event {
+	role := genai.RoleModel
+	if author == "user" {
+		role = genai.RoleUser
+	}
+	return &session.Event{
+		ID: id, InvocationID: invocationID, Author: author, Branch: branch, Timestamp: at,
+		LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(id, genai.Role(role))},
+	}
+}
+
+// newPassesRunner builds a runner whose root is an LLM agent, or for
+// "sequential" a sequential agent around one, so a test covers both entry
+// points: an LLM agent root runs through the node runtime, any other root
+// through the agent path.
+func newPassesRunner(t *testing.T, kind string, plugins []*plugin.Plugin, cfg *compaction.Config) (*Runner, session.Service) {
+	t.Helper()
+	root, err := llmagent.New(llmagent.Config{Name: "assistant", Model: &scriptedModel{replyFmt: "reply %d"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind == "sequential" {
+		root, err = sequentialagent.New(sequentialagent.Config{AgentConfig: agent.Config{Name: "sequence", SubAgents: []agent.Agent{root}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := session.InMemoryService()
+	r, err := New(Config{
+		AppName: "compaction_app", Agent: root, SessionService: svc, AutoCreateSession: true,
+		PluginConfig: PluginConfig{Plugins: plugins},
+		Compaction:   cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, svc
+}
+
 // TestSlidingWindowPassesAreBounded pins the cap on the summaries one
-// invocation stores, on both entry points: an LLM agent root runs through the
-// node runtime, any other root through the agent path.
+// invocation stores, on both entry points, when every pass makes progress.
 //
-// A plugin may rewrite a summary's record, and one that leaves it covering
-// nothing makes every pass select the same window again. Without the cap that
-// is a summarizer call after another at the end of the turn, for as long as
-// the plugin keeps doing it.
+// A backlog of single-turn invocations at interval 1 needs one pass each, so
+// one turn drains at most the cap and leaves the rest for later turns.
 func TestSlidingWindowPassesAreBounded(t *testing.T) {
 	t.Parallel()
 
 	for _, kind := range []string{"llm", "sequential"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			m := &scriptedModel{replyFmt: "reply %d"}
-			root, err := llmagent.New(llmagent.Config{Name: "assistant", Model: m})
-			if err != nil {
-				t.Fatal(err)
+			summarizer := &recordingSummarizer{summary: "summary"}
+			r, svc := newPassesRunner(t, kind, nil, &compaction.Config{CompactionInterval: 1, Summarizer: summarizer})
+			base := time.Now().Add(-time.Hour)
+			var backlog []*session.Event
+			for i := range 12 {
+				inv := fmt.Sprintf("old-%d", i)
+				backlog = append(backlog,
+					seededEvent(inv+"-q", inv, "user", "", base.Add(time.Duration(2*i)*time.Second)),
+					seededEvent(inv+"-a", inv, "assistant", "", base.Add(time.Duration(2*i+1)*time.Second)))
 			}
-			if kind == "sequential" {
-				root, err = sequentialagent.New(sequentialagent.Config{AgentConfig: agent.Config{Name: "sequence", SubAgents: []agent.Agent{root}}})
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			seedSession(t, svc, backlog)
 
-			// Rewrites a few more summaries than the cap allows, then leaves
-			// them alone, so an uncapped loop ends too and the test reports a
-			// count rather than hanging.
-			rewritten := 0
+			drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("q", genai.RoleUser), agent.RunConfig{}))
+			if got := summarizer.calls(); got != 8 {
+				t.Errorf("one turn over a backlog of 13 invocations made %d summarizer calls, want the cap of 8", got)
+			}
+		})
+	}
+}
+
+// TestSlidingWindowStopsWhenAPassMakesNoProgress pins that the runner stops
+// repeating passes once a stored summary covered nothing new, on both entry
+// points.
+//
+// A plugin may rewrite a summary's record, and one that leaves it covering
+// nothing makes every pass select the same window again. Without the check
+// that costs every pass of every turn, a summarizer call after another at the
+// end of Run.
+func TestSlidingWindowStopsWhenAPassMakesNoProgress(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []string{"llm", "sequential"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			p, err := plugin.New(plugin.Config{
 				Name: "empty-range",
 				OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
-					if ev.Actions.Compaction == nil || rewritten >= maxSlidingWindowPasses+3 {
+					if ev.Actions.Compaction == nil {
 						return nil, nil
 					}
-					rewritten++
 					out := *ev
 					rec := *ev.Actions.Compaction
 					rec.StartTimestamp, rec.EndTimestamp = time.Unix(1, 0), time.Unix(1, 0)
@@ -195,21 +275,55 @@ func TestSlidingWindowPassesAreBounded(t *testing.T) {
 				t.Fatal(err)
 			}
 			summarizer := &recordingSummarizer{summary: "summary"}
-			svc := session.InMemoryService()
-			r, err := New(Config{
-				AppName: "compaction_app", Agent: root, SessionService: svc, AutoCreateSession: true,
-				PluginConfig: PluginConfig{Plugins: []*plugin.Plugin{p}},
-				Compaction:   &compaction.Config{CompactionInterval: 2, Summarizer: summarizer},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			r, _ := newPassesRunner(t, kind, []*plugin.Plugin{p}, &compaction.Config{CompactionInterval: 2, Summarizer: summarizer})
 
 			drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("q1", genai.RoleUser), agent.RunConfig{}))
 			drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("q2", genai.RoleUser), agent.RunConfig{}))
-			if got := summarizer.calls(); got != maxSlidingWindowPasses {
-				t.Errorf("one turn made %d summarizer calls while every summary covered nothing, want the cap of %d", got, maxSlidingWindowPasses)
+			if got := summarizer.calls(); got != 1 {
+				t.Errorf("one turn made %d summarizer calls while every summary covered nothing, want 1", got)
 			}
 		})
+	}
+}
+
+// TestSlidingWindowMovesPastEventsTiedAcrossBranches pins, through
+// Runner.Run, that two events of one invocation on different branches at the
+// same instant neither cost a summarizer call per pass nor stop later turns
+// from being compacted.
+//
+// A hole is keyed by invocation and timestamp, so the summary of either event
+// names the other as a hole and excludes itself with it. Every pass then chose
+// the same window again: 8 summarizer calls per turn, and every later turn
+// left raw. The SQL backend stores microseconds, so parallel nodes writing
+// within one produce exactly this history.
+func TestSlidingWindowMovesPastEventsTiedAcrossBranches(t *testing.T) {
+	t.Parallel()
+
+	summarizer := &recordingSummarizer{summary: "summary"}
+	r, svc := newPassesRunner(t, "llm", nil, &compaction.Config{CompactionInterval: 1, Summarizer: summarizer})
+	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	seedSession(t, svc, []*session.Event{
+		seededEvent("q0", "inv0", "user", "", base),
+		seededEvent("n0", "inv0", "node_a", "fan.node_a", base.Add(time.Second)),
+		seededEvent("a0", "inv0", "assistant", "", base.Add(time.Second)),
+	})
+
+	before := 0
+	for turn := 1; turn <= 3; turn++ {
+		drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText(fmt.Sprintf("q%d", turn), genai.RoleUser), agent.RunConfig{}))
+		calls := summarizer.calls() - before
+		before = summarizer.calls()
+		raw := rawEventsIn(getSession(t, svc, "u", "s"))
+		t.Logf("turn %d: %d summarizer calls, %d raw events", turn, calls, raw)
+		// Turn 1 summarizes the seeded invocation's root events and the turn
+		// itself; later turns only themselves.
+		if want := map[bool]int{true: 2, false: 1}[turn == 1]; calls != want {
+			t.Errorf("turn %d made %d summarizer calls, want %d", turn, calls, want)
+		}
+		// The tied pair stays raw, visible rather than lost; everything else
+		// is summarized.
+		if raw != 2 {
+			t.Errorf("turn %d left %d events raw, want only the 2 tied events", turn, raw)
+		}
 	}
 }

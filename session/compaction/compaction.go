@@ -168,8 +168,8 @@ type Config struct {
 	// fans out to parallel nodes, a compaction therefore stores one summary,
 	// and makes one summarizer call, for each scope its invocations touched.
 	// At the end of an invocation the runner repeats compaction while each
-	// pass stores a summary, up to a small fixed number of passes, so a backlog
-	// drains several windows per invocation.
+	// pass stores a summary that covers something new, up to a small fixed
+	// number of passes, so a backlog drains several windows per invocation.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

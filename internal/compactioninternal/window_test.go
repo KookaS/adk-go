@@ -747,12 +747,12 @@ func TestSelectSlidingWindowRetryDoesNotGrow(t *testing.T) {
 // TestSlidingWindowMakesProgressAcrossABranchChange pins that a branch change
 // inside an invocation does not stall compaction.
 //
-// The window is trimmed to one branch and one isolation scope, so when the
-// branch changes inside an invocation the cut stops short of that invocation's
-// last event. Progress was then measured against the newest compaction's end
-// timestamp, and the slice was taken from the invocation's first event however
-// much of it was already summarized, so every later turn recomputed a
-// byte-identical window and paid for a model call that changed nothing.
+// A window covers one branch and one isolation scope, so when the branch
+// changes inside an invocation one summary does not cover all of it. Progress
+// was once measured against the newest compaction's end timestamp, and the
+// slice was taken from the invocation's first event however much of it was
+// already summarized, so every later turn recomputed a byte-identical window
+// and paid for a model call that changed nothing.
 // Forking a child branch inside one invocation is the ordinary multi-agent
 // shape, so this was not an edge case.
 func TestSlidingWindowMakesProgressAcrossABranchChange(t *testing.T) {
@@ -1243,6 +1243,22 @@ func TestSlidingWindowNeverResummarizesOnlyTheOverlap(t *testing.T) {
 			want: []string{"q3", "a3"},
 		},
 		{
+			// The step past the blocked call first finds a finished tool
+			// exchange that also sits in the overlap, and has to keep going.
+			name: "tool exchange in the overlap before the blocked call",
+			all: []*session.Event{
+				textEvent("q1", "inv1", 1, "q1"),
+				callEvent("c1", "inv1", 2, "c1"),
+				responseEvent("r1", "inv1", 3, "c1"),
+				modelTextEvent("a1", "inv1", 4, "a1"),
+				compactionEvent("s1", 5, 1, 4, "summary of inv1"),
+				callEvent("pending", "inv2", 6, "c-pending"),
+				textEvent("q3", "inv3", 7, "q3"),
+				modelTextEvent("a3", "inv3", 8, "a3"),
+			},
+			want: []string{"q3", "a3"},
+		},
+		{
 			name: "scope present only in the overlap",
 			all: []*session.Event{
 				onScope(callEvent("y1", "inv1", 1, "c1"), "fan.node_a", ""),
@@ -1292,5 +1308,36 @@ func TestSlidingWindowDrainsBranchesWithOverlap(t *testing.T) {
 	_, raw := compactPasses(t, all, 1, 1, 20)
 	if len(raw) != 0 {
 		t.Errorf("events left raw with overlap 1: %v", raw)
+	}
+}
+
+// TestSlidingWindowMovesPastEventsTiedAcrossScopes pins that two events of one
+// invocation on different branches at the same instant do not stall the
+// window.
+//
+// A hole is keyed by invocation and timestamp, so the hole one scope's summary
+// names for the other scope's event matches its own event too, and neither can
+// be covered. Selection kept offering them, so every pass re-summarized the
+// same event and the invocations behind them were never compacted. The SQL
+// backend stores microseconds, so parallel nodes produce such ties.
+func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
+	t.Parallel()
+
+	all := []*session.Event{
+		textEvent("q0", "inv0", 1, "q0"),
+		onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+		modelTextEvent("a0", "inv0", 2, "a0"),
+		textEvent("q1", "inv1", 3, "q1"),
+		modelTextEvent("r1", "inv1", 4, "r1"),
+		textEvent("q2", "inv2", 5, "q2"),
+		modelTextEvent("r2", "inv2", 6, "r2"),
+	}
+	chosen, raw := compactPasses(t, all, 1, 0, 8)
+	if diff := cmp.Diff([][]string{{"q0", "a0"}, {"q1", "r1"}, {"q2", "r2"}}, chosen); diff != "" {
+		t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
+	}
+	// The tied pair stays raw: visible, not lost.
+	if diff := cmp.Diff([]string{"n0", "a0"}, raw); diff != "" {
+		t.Errorf("events left raw mismatch (-want +got):\n%s", diff)
 	}
 }
