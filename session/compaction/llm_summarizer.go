@@ -144,11 +144,16 @@ type LLMSummarizerConfig struct {
 	// a previous summary is therefore declined when the summary alone exceeds
 	// the budget, and also when it is under the budget but leaves too little
 	// for the other parts, each of which needs room for its author label and a
-	// truncation note besides its text. Under tail retention neither clears on
-	// its own: every window is seeded with the same stored summary and the
-	// window behind it only grows, so compaction reports an error on every turn
-	// until the cap is raised, while the stored summary stays in force and the
-	// prompt grows uncompacted.
+	// truncation note besides its text. The error blames the summary only in
+	// those two cases; a window refused for any other reason gets a neutral
+	// one. With tail retention alone neither case clears on its own: every
+	// window is seeded with the same stored summary and the window behind it
+	// only grows, so compaction fails each time it triggers, logging the error
+	// and continuing with an uncompacted prompt, until the cap is raised. The
+	// stored summary stays in force meanwhile. With the sliding window enabled
+	// as well, its next record, built from a window that leaves previous
+	// summaries out, becomes the seed instead, and tail retention resumes from
+	// that.
 	//
 	// That is a trade-off. Cutting the summary to fit would keep compaction
 	// running, but would drop whatever the summary listed last on every pass,
@@ -603,11 +608,7 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	// parts harder would have fit.
 	summary, summaryParts := summaryChars(events)
 	others := countRenderedParts(events) - summaryParts
-	if summaryParts > 0 && others == 0 {
-		// summaryChars counts a joining newline after every summary line, and
-		// with nothing after them the last one has none.
-		summary--
-	}
+	overhead := s.perPartOverhead(events)
 	if others > 0 {
 		// The per-part room has to cover what formatEvents wraps around the
 		// value, not just the suffix truncateTo appends: the author label, the
@@ -624,7 +625,7 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 		// exactly the configuration that most needs it: the window was refused
 		// instead of shrunk, and since selection is size-capped the same window
 		// was refused on every later turn and compaction stopped for good.
-		if cap := (s.maxTranscriptChars-summary)/others - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
+		if cap := (s.maxTranscriptChars-summary)/others - overhead; cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
 			if shrunk := s.formatEvents(events, cap); utf8.RuneCountInString(shrunk) < size {
 				transcript, size = shrunk, utf8.RuneCountInString(shrunk)
 			}
@@ -633,15 +634,25 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	if size <= s.maxTranscriptChars {
 		return transcript, nil
 	}
-	// A smaller window cannot help either case: tail retention seeds every
-	// window with the same summary, and the window behind it only grows.
+	// With a previous summary a smaller window is not on offer: tail retention
+	// seeds every window with the same summary, and the window behind it only
+	// grows. The summary is named as the cause only where the arithmetic shows
+	// it: alone over the budget, or leaving no per-part room that the whole
+	// budget would have left.
+	//
+	// summary counts the newline joining the summary to the next line, which
+	// the cap above has to reserve; the errors report the rendered lines.
+	rendered := max(summary-1, 0)
 	switch {
-	case summary > s.maxTranscriptChars:
+	case rendered > s.maxTranscriptChars:
 		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, is %d characters on its own: raise MaxTranscriptChars",
-			size, s.maxTranscriptChars, len(events), summary)
-	case summary > 0:
+			size, s.maxTranscriptChars, len(events), rendered)
+	case summary > 0 && others > 0 && (s.maxTranscriptChars-summary)/others <= overhead && s.maxTranscriptChars/others > overhead:
 		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, takes %d characters and leaves %d for the other %d parts: raise MaxTranscriptChars",
-			size, s.maxTranscriptChars, len(events), summary, s.maxTranscriptChars-summary, others)
+			size, s.maxTranscriptChars, len(events), rendered, s.maxTranscriptChars-rendered, others)
+	case summary > 0:
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events that includes a previous summary, which is never truncated: raise MaxTranscriptChars",
+			size, s.maxTranscriptChars, len(events))
 	}
 	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
 		size, s.maxTranscriptChars, len(events))
@@ -654,8 +665,8 @@ func summaryLine(ev *session.Event, p *genai.Part) string {
 
 // summaryChars returns how many characters the previous summaries in events
 // take in the transcript, and how many lines they render. Each line is counted
-// with the newline that joins it to the next; renderTranscript drops the last
-// one when nothing follows.
+// with a joining newline, so chars is one more than the summary lines render
+// to: the newline joining them to whatever follows.
 //
 // A previous summary is never truncated. Under tail retention it is the only
 // record of everything before the retained tail, and cutting it at the

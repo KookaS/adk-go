@@ -1252,9 +1252,10 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 // exemption exists to stop, so the window is refused instead and the error
 // says the summary is why. The rolling summary already stored stays in force.
 //
-// Both cases tell the caller to raise the cap, since tail retention seeds every
+// Every case tells the caller to raise the cap, since tail retention seeds every
 // window with the same summary and a smaller window is not on offer. The error
-// carries sizes, never the summary's text.
+// blames the summary only when the arithmetic shows it is the cause, reports
+// the length the summary renders to, and carries sizes, never its text.
 func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 	t.Parallel()
 
@@ -1265,13 +1266,24 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 		}
 		return events
 	}
+	toolTurns := func(n, size int) []*session.Event {
+		var events []*session.Event
+		for i := range n {
+			events = append(events, newEvent(fmt.Sprintf("r%d", i), "inv2", i+2, "user", &genai.Part{
+				FunctionResponse: &genai.FunctionResponse{
+					ID: fmt.Sprintf("c%d", i), Name: "search", Response: map[string]any{"body": strings.Repeat("y", size)},
+				},
+			}))
+		}
+		return events
+	}
 	tests := []struct {
 		name    string
 		budget  int
 		summary string
 		turns   []*session.Event
-		// want are fragments the error must contain.
-		want []string
+		// want are fragments the error must contain, absent ones it must not.
+		want, absent []string
 	}{
 		{
 			// Under the default per-part cap, so cutting it would once have
@@ -1280,7 +1292,17 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			budget:  1000,
 			summary: strings.Repeat("s", 1500) + " Durable facts: FACT-1",
 			turns:   turns(1, 13),
-			want:    []string{"is 1530 characters on its own"},
+			want:    []string{"is 1529 characters on its own"},
+		},
+		{
+			// The summary line is exactly the budget, so it fits on its own and
+			// it is the one turn after it that does not.
+			name:    "the summary alone is exactly the budget",
+			budget:  1000,
+			summary: strings.Repeat("s", 971) + " Durable facts: FACT-1",
+			turns:   turns(1, 13),
+			want:    []string{"takes 1000 characters and leaves 0 for the other 1 parts"},
+			absent:  []string{"on its own"},
 		},
 		{
 			// Nothing follows the summary line, so no newline is joined after
@@ -1297,7 +1319,29 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			budget:  10000,
 			summary: strings.Repeat("s", 8985) + " Durable facts: FACT-1",
 			turns:   turns(30, 200),
-			want:    []string{"takes 9015 characters and leaves 985 for the other 30 parts"},
+			want:    []string{"takes 9014 characters and leaves 986 for the other 30 parts"},
+		},
+		{
+			// The whole budget leaves the same per-part room the remainder does,
+			// so the summary is not why the window does not fit: the tool lines
+			// render longer than the shrink pass allows for.
+			name:    "a refusal the summary did not cause does not blame it",
+			budget:  2000,
+			summary: "FACT-1 noted",
+			turns:   toolTurns(20, 500),
+			want:    []string{"includes a previous summary"},
+			absent:  []string{"takes", "on its own"},
+		},
+		{
+			// Even the whole budget leaves each of 60 turns less than its label
+			// and truncation note need, so the window would not fit without the
+			// summary either.
+			name:    "too many parts for the budget is not blamed on the summary",
+			budget:  2000,
+			summary: "FACT-1 noted",
+			turns:   turns(60, 100),
+			want:    []string{"includes a previous summary"},
+			absent:  []string{"takes", "on its own"},
 		},
 	}
 	for _, tt := range tests {
@@ -1313,7 +1357,12 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			_, err = s.SummarizeEvents(t.Context(), append([]*session.Event{previousSummary(tt.summary)}, tt.turns...))
 
 			if err == nil {
-				t.Fatalf("SummarizeEvents() accepted a window whose previous summary does not leave room under the %d budget; the summary was cut to fit", tt.budget)
+				t.Fatalf("SummarizeEvents() accepted a window that does not fit under the %d budget with its previous summary whole; the summary was cut to fit", tt.budget)
+			}
+			for _, absent := range tt.absent {
+				if strings.Contains(err.Error(), absent) {
+					t.Errorf("error %q contains %q", err, absent)
+				}
 			}
 			for _, want := range append(tt.want, "previous summary", "raise MaxTranscriptChars") {
 				if !strings.Contains(err.Error(), want) {
