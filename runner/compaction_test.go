@@ -1289,6 +1289,13 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 	if recentFolds > lastTurns/4 {
 		t.Errorf("tail retention folded on %d of the last %d turns, want it rare once the chain is rolled up", recentFolds, lastTurns)
 	}
+	// And the session ends bounded, not only right after each fold.
+	if got := summariesIn(m.last()); got > 2 {
+		t.Errorf("final prompt carries %d summaries, want at most 2", got)
+	}
+	if got := m.last().chars; got > 4*threshold {
+		t.Errorf("final prompt is %d characters, want it under the %d-character threshold", got, 4*threshold)
+	}
 	t.Logf("folds: %d total, %d in the last %d turns; last prompt %d characters, %d summaries; summarizer calls %d",
 		folds, recentFolds, lastTurns, m.last().chars, summariesIn(m.last()), s.callCount())
 }

@@ -159,23 +159,24 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	// same key. The window holds the very pointers the session holds, so this
 	// is exact, where the key is not: an event outside the window colliding
 	// with one inside it used to be read as summarized and recorded as no hole
-	// at all, which is the under-naming case above. The synthetic seed is the
-	// one window element absent from the session, and it matches nothing here,
-	// which is correct because it stands for events rather than being one.
+	// at all, which is the under-naming case above. The synthetic seeds are
+	// the only window elements absent from the session, and they match nothing
+	// here, which is correct because each stands for events rather than being
+	// one.
 	summarized := make(map[*session.Event]struct{}, len(events))
 	for _, ev := range events {
 		summarized[ev] = struct{}{}
 	}
 
-	// A window rolling up an earlier summary carries it as its first element,
-	// so everything that summary stood for is inside the new range while being
-	// absent from the window. Those events are represented, transitively, and
-	// recording them as holes is what makes a rolling summary fail to replace
-	// the one it was built from: the new record then leaves out events the old
-	// one covered, so it cannot subsume it, and every pass adds another summary
-	// to the prompt instead of superseding the last. The exclusion list grows
-	// with the session on top of that, since each pass inherits the previous
-	// pass's holes.
+	// A window rolling up earlier summaries carries each of them as a seed
+	// ahead of its raw events, so everything those summaries stood for is
+	// inside the new range while being absent from the window. Those events are
+	// represented, transitively, and recording them as holes is what makes a
+	// rolling summary fail to replace the ones it was built from: the new
+	// record then leaves out events an old one covered, so it cannot subsume
+	// it, and every pass adds another summary to the prompt instead of
+	// superseding the last. The exclusion list grows with the session on top of
+	// that, since each pass inherits the previous pass's holes.
 	var rolled []*session.EventCompaction
 	for _, ev := range events {
 		if hasCompaction(ev) {
