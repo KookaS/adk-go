@@ -289,9 +289,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // never. Refusing a window that cannot grow would refuse the same one on every
 // later turn. So a scope-cut window is summarized as it is when refused. Any
 // other refused window is summarized as it is only once a wider candidate
-// fails to enlarge it: one that does not strictly contain it, or is empty.
-// Otherwise it comes back as nil, to be retried wider once more invocations
-// arrive.
+// fails to enlarge it, by not strictly containing it or by being empty,
+// after a turn has had the chance to lift what stops it. Otherwise it comes
+// back as nil, to be retried wider once more invocations arrive.
 func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
 		return nil, false
@@ -404,10 +404,11 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	// where a paused run reuses its invocation ID, as well as by a
 	// late-resuming invocation, and it did not recover when the tool answered.
 	//
-	// windowThrough is that window ending with invocation endID. cut reports
-	// that the scope trim shortened it, so no later end can enlarge it. The
-	// open-call trims do not count: answering the call lifts them.
-	windowThrough := func(endID string) (window []*session.Event, cut bool) {
+	// windowThrough is that window ending with invocation endID. scoped is
+	// the slice it was trimmed from once cut to one scope. cut reports that the
+	// scope trim shortened it, so no later end can enlarge it. The open-call
+	// trims do not count: answering the call lifts them.
+	windowThrough := func(endID string) (window, scoped []*session.Event, cut bool) {
 		endPos := position[endID]
 		first, last := -1, -1
 		for i, ev := range events {
@@ -426,7 +427,7 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 			}
 		}
 		if first < 0 || last < first {
-			return nil, false
+			return nil, nil, false
 		}
 
 		window = make([]*session.Event, 0, last-first+1)
@@ -448,13 +449,13 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		// would fold a sub-agent's content into a summary visible to the parent,
 		// defeating the filters that keep those separate.
 		untrimmed := len(window)
-		window = trimToOneScope(window)
-		cut = len(window) != untrimmed
+		scoped = trimToOneScope(window)
+		cut = len(scoped) != untrimmed
 
-		if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
-			return trimmed, cut
+		if trimmed := longestSelfContainedPrefix(scoped); len(trimmed) > 0 {
+			return trimmed, scoped, cut
 		}
-		return skipBlockedHead(window), cut
+		return skipBlockedHead(scoped), scoped, cut
 	}
 
 	// pinned reports that the largest refused window may never be enlarged:
@@ -465,19 +466,23 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	var refused []*session.Event
 	pinned := false
 	for k := interval - 1; k < len(newPositions); k++ {
-		window, cut := windowThrough(order[newPositions[k]])
-		if len(window) == 0 {
-			if k == interval-1 {
-				return nil, false
-			}
-			pinned = true
-			continue
+		endID := order[newPositions[k]]
+		window, scoped, cut := windowThrough(endID)
+		if len(window) == 0 && k == interval-1 {
+			return nil, false
 		}
-		// A wider candidate that does not enlarge the refused window is not
-		// asked again, since it would only be refused again. A later one still
-		// can, once the call the window stopped before is answered.
+		// A wider candidate that does not enlarge the refused window is the
+		// refused window again, an empty one, or a run past a blocked head that
+		// starts after the refused window, which summarizing would leave raw
+		// ahead of it. It is not asked. It shows widening failed only once a
+		// turn has had the chance to lift what stops the window: when the event
+		// right after the refused window arrived with endID itself, the call
+		// endID opened may be answered by the next turn. A later candidate can
+		// still enlarge the window once that happens.
 		if refused != nil && !strictlyContains(window, refused) {
-			pinned = true
+			if next := eventAfter(scoped, refused); next == nil || next.InvocationID != endID {
+				pinned = true
+			}
 			continue
 		}
 		if worth == nil || worth(window) {
@@ -489,6 +494,18 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		return refused, false
 	}
 	return nil, refused != nil
+}
+
+// eventAfter returns the event of events that follows inner's last, or nil
+// when there is none.
+func eventAfter(events, inner []*session.Event) *session.Event {
+	last := inner[len(inner)-1]
+	for i, ev := range events {
+		if ev == last && i+1 < len(events) {
+			return events[i+1]
+		}
+	}
+	return nil
 }
 
 // strictlyContains reports whether outer holds every event of inner and more.

@@ -52,8 +52,9 @@ func HasTailRetention(cfg *compaction.Config) bool {
 // It returns a nil event, and no error, whenever there is nothing to do: fewer
 // than cfg.CompactionInterval invocations since the last compaction, a window
 // with no self-contained prefix, a window no larger than the last summary in
-// its scope, or a summarizer that declined to produce a summary. Callers treat
-// all four the same way, by leaving history untouched.
+// its scope unless widening cannot enlarge it, or a summarizer that declined to
+// produce a summary. Callers treat all four the same way, by leaving history
+// untouched.
 //
 // The runner calls this after an invocation finishes and all of its events have
 // been persisted; compacting mid-invocation is the tail-retention strategy's
@@ -186,18 +187,27 @@ func worthSummarizing(events []*session.Event) func([]*session.Event) bool {
 	}
 }
 
-// removed returns the raw events of before that after no longer holds.
+// removed returns the events of before that after no longer holds.
 //
-// Summaries are left out: Apply materializes each one afresh, so a summary
-// never matches itself across two calls and would always look removed.
+// Apply materializes each summary afresh, so a summary never matches itself
+// across two calls. It is matched by its compaction record instead, which the
+// materialized copy shares with the stored event.
 func removed(before, after []*session.Event) []*session.Event {
 	kept := make(map[*session.Event]bool, len(after))
+	keptSummaries := make(map[*session.EventCompaction]bool)
 	for _, ev := range after {
 		kept[ev] = true
+		if hasCompaction(ev) {
+			keptSummaries[ev.Actions.Compaction] = true
+		}
 	}
 	var out []*session.Event
 	for _, ev := range before {
-		if !hasCompaction(ev) && !kept[ev] {
+		if hasCompaction(ev) {
+			if !keptSummaries[ev.Actions.Compaction] {
+				out = append(out, ev)
+			}
+		} else if !kept[ev] {
 			out = append(out, ev)
 		}
 	}

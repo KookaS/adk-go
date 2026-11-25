@@ -165,17 +165,18 @@ type Config struct {
 	// time rather than summarizing all of it in one call.
 	//
 	// A window is skipped when it would remove no more from the prompt than
-	// the last summary written for its branch is long, since that summary is
-	// the best guess at how long this one will be. A skipped window is extended
-	// by the invocations that have arrived since, one at a time, and retried
-	// on later turns, so a summarizer that writes summaries of a roughly fixed
-	// length compacts less often instead of growing the prompt. A summarizer
-	// whose summaries grow with their input can still grow it. A window cut
-	// short at a change of branch is summarized as it is, since extending
-	// cannot enlarge it. One cut short before an unanswered tool call waits
-	// until an extended window includes the answer, or is summarized as it is
-	// once extending fails to enlarge it. The first summary on a branch has
-	// nothing to be compared with and is always written.
+	// the last summary written for its branch and isolation scope is long,
+	// since that summary is the best guess at how long this one will be. A
+	// skipped window is extended by the invocations that have arrived since,
+	// one at a time, and retried on later turns, so a summarizer that writes
+	// summaries of a roughly fixed length compacts less often instead of
+	// growing the prompt. A summarizer whose summaries grow with their input
+	// can still grow it. A skipped window that extending cannot enlarge, for
+	// any reason, is summarized as it is: at once when it was cut short at a
+	// change of branch or isolation scope, and otherwise once a later turn has
+	// had the chance to enlarge it and has not, such as by answering the tool
+	// call it stops before. The first summary in a branch and isolation scope
+	// has nothing to be compared with and is always written.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

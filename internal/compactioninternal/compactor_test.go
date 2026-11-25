@@ -862,6 +862,72 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 			wantWindow: []string{"u1"},
 		},
 		{
+			// inv2 opened c-p2 in the turn just finished, so the window through
+			// it is [u1 m1] again only because no turn has had the chance to
+			// answer the call yet. The 4-character window waits rather than
+			// being paid for against a 200-character summary.
+			name: "a window followed by a call the newest turn opened waits",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 3, "hi"), modelTextEvent("m1", "inv1", 4, "yo"),
+				callEvent("p2", "inv2", 5, "c-p2"),
+			},
+		},
+		{
+			// inv3 has had the chance to answer c-p2 and did not.
+			name: "a window followed by a call a later turn leaves open is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 3, "hi"), modelTextEvent("m1", "inv1", 4, "yo"),
+				callEvent("p2", "inv2", 5, "c-p2"),
+				textEvent("u3", "inv3", 6, "q3"),
+			},
+			wantWindow: []string{"u1", "m1"},
+		},
+		{
+			// The window through inv2 is empty because of the call inv2 opened
+			// at u1's instant, which no turn has had the chance to answer.
+			name: "a window whose wider candidate is empty because of the newest turn waits",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 4, "hi"), callEvent("p2", "inv2", 4, "c-p2"),
+			},
+		},
+		{
+			// [u1] is refused and inv2 does not enlarge it, but inv3 answers c1
+			// and gives a window that does. That one is refused too, and can
+			// still grow, so neither is summarized.
+			name: "a refused window that a later candidate enlarges is not summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 3, "q1"), callEvent("p1", "inv1", 4, "c1"),
+				textEvent("u2", "inv2", 5, "q2"), modelTextEvent("m2", "inv2", 6, "a2"),
+				responseEvent("r1", "inv3", 7, "c1"), modelTextEvent("m3", "inv3", 8, "a3"),
+			},
+		},
+		{
+			// s1 is the latest summary but s0 is longer. A placeholder only
+			// longer than s1 would be ".." and fold into s0.
+			name: "the probe's placeholder is longer than every summary in the scope",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, ".."),
+				textEvent("e1", "inv1", 3, "q1"),
+				compactionEvent("s1", 4, 3, 3, "x"),
+				textEvent("e2", "inv2", 1, "hello world"),
+			},
+			wantWindow: []string{"e2"},
+		},
+		{
 			// A probe record whose text matched s0's, over s0's range, would be
 			// folded into s0 as a correction and leave the window in the prompt.
 			name: "a summary whose text matches the probe's placeholder does not hide the window",
@@ -884,6 +950,22 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 				c.Parts = append(c.Parts, &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}})
 				return evs
 			}(),
+		},
+		{
+			// Overlap pulls inv0 back, so the window's record subsumes s0 and
+			// removes its image from the prompt, which the count cannot see.
+			name: "media in a summary the window subsumes is unmeasured",
+			cfg:  compaction.Config{CompactionInterval: 1, OverlapSize: 1},
+			events: func() []*session.Event {
+				s0 := compactionEvent("s0", 2, 1, 1, "xx")
+				c := s0.Actions.Compaction.CompactedContent
+				c.Parts = append(c.Parts, &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}})
+				return []*session.Event{
+					textEvent("e1", "inv0", 1, "q"), s0,
+					{ID: "x", InvocationID: "inv1", Timestamp: at(3), Author: "user"},
+				}
+			}(),
+			wantWindow: []string{"e1", "x"},
 		},
 	}
 
