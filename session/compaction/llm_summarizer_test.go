@@ -1098,3 +1098,149 @@ func TestCustomPromptTemplateIsUsedVerbatim(t *testing.T) {
 		t.Errorf("default template leaked into a custom one\nprompt:\n%s", prompt)
 	}
 }
+
+// previousSummary is a seeded summary the way tail retention builds one: an
+// event carrying Actions.Compaction whose content is the summary itself.
+func previousSummary(text string) *session.Event {
+	ev := compactionEvent("prev", 1, 1, 1, text)
+	ev.Author = "model"
+	ev.LLMResponse.Content = ev.Actions.Compaction.CompactedContent
+	return ev
+}
+
+// TestFormatEventsRendersAPreviousSummaryWhole pins that the per-part cap does
+// not cut a previous summary.
+//
+// Under tail retention the previous summary is the only record of everything
+// before the retained tail. Cut at the cap, whatever it listed last -- the
+// durable-facts section the default prompt asks for -- was dropped on the next
+// pass and could not come back.
+func TestFormatEventsRendersAPreviousSummaryWhole(t *testing.T) {
+	t.Parallel()
+
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: &partialModel{}})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+
+	// Sized from the cap so the summary runs past it whatever the default is.
+	summary := strings.Repeat("s", 2*s.maxToolContentChars) + " Durable facts: FACT-1"
+	pasted := strings.Repeat("p", 2*s.maxToolContentChars) + " PASTED-END"
+	got := s.formatEvents([]*session.Event{
+		previousSummary(summary),
+		textEvent("u1", "inv2", 2, pasted),
+	}, s.maxToolContentChars)
+
+	if !strings.Contains(got, summary) {
+		t.Errorf("a %d-character previous summary was cut at the %d-character cap: its tail is missing from the transcript",
+			utf8.RuneCountInString(summary), s.maxToolContentChars)
+	}
+	if strings.Contains(got, "PASTED-END") {
+		t.Errorf("an ordinary text part was rendered whole: the cap no longer applies outside previous summaries")
+	}
+}
+
+// TestShrinkPassKeepsAPreviousSummaryWhole pins that the pass which shrinks an
+// oversized transcript shares out only what the previous summary leaves.
+//
+// The pass derives a per-part cap from the budget. Applied to the summary too,
+// it cut it to that cap; skipped for the summary but still dividing the whole
+// budget by every part, it lets the summary overrun its share and refuses a
+// window that shrinking the other parts harder would fit.
+func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
+	t.Parallel()
+
+	summary := strings.Repeat("s", 2500) + " Durable facts: FACT-1"
+	// What the summary costs in the transcript: "model: ", the text, and the
+	// newline joining it to the next line.
+	summaryCost := len("model: ") + len(summary) + 1
+
+	tests := []struct {
+		name string
+		// left is the budget beyond the summary's own cost.
+		left  int
+		turns int
+		// thought is reasoning stored on the previous summary. It is never
+		// rendered, so it must not cost anything either.
+		thought string
+	}{
+		{name: "five turns share what is left", left: 500, turns: 5},
+		{
+			// Room for one shrunk line and no more. Counting the summary among
+			// the parts that share the remainder, or charging for its thought,
+			// leaves no per-part cap at all and the window is refused.
+			name:    "one turn takes all that is left",
+			left:    70,
+			turns:   1,
+			thought: strings.Repeat("r", 500),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			budget := summaryCost + tt.left
+			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: &partialModel{}, MaxTranscriptChars: budget})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+			prev := previousSummary(summary)
+			if tt.thought != "" {
+				prev.LLMResponse.Content = &genai.Content{Role: "model", Parts: []*genai.Part{
+					{Text: tt.thought, Thought: true},
+					{Text: summary},
+				}}
+			}
+			events := []*session.Event{prev}
+			for i := range tt.turns {
+				events = append(events, textEvent(fmt.Sprintf("u%d", i), "inv2", i+2, strings.Repeat("y", 1000)))
+			}
+
+			got, err := s.renderTranscript(events)
+			if err != nil {
+				t.Fatalf("renderTranscript() = %v, want the other parts shrunk around the previous summary", err)
+			}
+			if !strings.Contains(got, summary) {
+				t.Errorf("the shrink pass cut the previous summary: its tail is missing from the transcript")
+			}
+			if n := utf8.RuneCountInString(got); n > budget {
+				t.Errorf("transcript is %d characters, over the %d budget", n, budget)
+			}
+		})
+	}
+}
+
+// TestPreviousSummaryOverTheBudgetIsRefusedNotCut pins what happens when a
+// previous summary alone does not fit MaxTranscriptChars.
+//
+// Cutting it would lose its tail for good, which is the defect the summary
+// exemption exists to stop, so the window is refused instead and the error
+// says the summary is why. The rolling summary already stored stays in force.
+func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
+	t.Parallel()
+
+	const budget = 1000
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m, MaxTranscriptChars: budget})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+
+	// Under the default per-part cap, so before this change the first pass
+	// rendered it whole and the shrink pass then cut it to fit.
+	summary := strings.Repeat("s", budget*3/2) + " Durable facts: FACT-1"
+	_, err = s.SummarizeEvents(t.Context(), []*session.Event{
+		previousSummary(summary),
+		textEvent("u1", "inv2", 2, "next question"),
+	})
+
+	if err == nil {
+		t.Fatalf("SummarizeEvents() accepted a window whose previous summary alone is over the %d budget; the summary was cut to fit", budget)
+	}
+	if !strings.Contains(err.Error(), "previous summary") {
+		t.Errorf("error %q does not say the previous summary is what does not fit", err)
+	}
+	if len(m.requests) != 0 {
+		t.Errorf("the model was called %d times, want 0", len(m.requests))
+	}
+}

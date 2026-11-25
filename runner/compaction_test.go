@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1979,4 +1980,85 @@ func TestBeforeRunPluginCannotPlantACompactionRecord(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestRollingSummaryKeepsItsTailWhenReSummarized pins that tail retention with
+// the built-in summarizer does not lose what a long rolling summary lists last.
+//
+// The summarizer capped every rendered part at MaxToolContentChars, the seeded
+// previous summary included. A rolling summary longer than the cap had its tail
+// cut on the next pass, and the next summary was built from the cut text, so a
+// fact listed there was gone for good. Measured: 2,500-character summaries
+// ending in a durable-facts list lost the fact planted in turn one within six
+// passes; 1,500-character ones kept it.
+func TestRollingSummaryKeepsItsTailWhenReSummarized(t *testing.T) {
+	t.Parallel()
+
+	const userID, sessionID = "u", "s"
+	summarizerModel := &factListingModel{narrative: 2500}
+	summ, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: summarizerModel})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+	m := &proportionalUsageModel{}
+	r, _ := newCompactionRunner(t, m, &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: summ})
+
+	for i := 1; i <= 8; i++ {
+		text := fmt.Sprintf("question %d %s", i, strings.Repeat("q", 100))
+		if i == 1 {
+			text = "FACT-1 " + text
+		}
+		drain(t, r.Run(t.Context(), userID, sessionID, genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{}))
+	}
+
+	if n := summarizerModel.calls(); n < 3 {
+		t.Fatalf("the summarizer ran %d times, want at least 3 so a rolling summary is re-summarized more than once", n)
+	}
+	var prompt strings.Builder
+	for _, c := range m.lastPrompt() {
+		for _, p := range c.Parts {
+			prompt.WriteString(p.Text)
+		}
+	}
+	if !strings.Contains(prompt.String(), "FACT-1") {
+		t.Errorf("FACT-1 is missing from the last prompt: the previous summary was cut before its durable-facts list when it was re-summarized")
+	}
+}
+
+// factListingModel is a summarizer model that writes a long narrative and then
+// lists every FACT-n token it was shown, the way a real summary puts its
+// durable-facts section last.
+type factListingModel struct {
+	narrative int
+
+	mu sync.Mutex
+	n  int
+}
+
+var plantedFactPattern = regexp.MustCompile(`FACT-[0-9]+`)
+
+func (m *factListingModel) Name() string { return "fact-listing" }
+
+func (m *factListingModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	m.mu.Lock()
+	m.n++
+	m.mu.Unlock()
+
+	var prompt strings.Builder
+	for _, c := range req.Contents {
+		for _, p := range c.Parts {
+			prompt.WriteString(p.Text)
+		}
+	}
+	facts := slices.Compact(slices.Sorted(slices.Values(plantedFactPattern.FindAllString(prompt.String(), -1))))
+	summary := strings.Repeat("n", m.narrative) + " Durable facts: " + strings.Join(facts, " ")
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{Content: genai.NewContentFromText(summary, genai.RoleModel)}, nil)
+	}
+}
+
+func (m *factListingModel) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.n
 }
