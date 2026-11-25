@@ -811,6 +811,80 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 			},
 			wantWindow: []string{"u1", "p1", "u2", "m2", "r1", "m3"},
 		},
+		{
+			// The window through inv1 stops before p1, but the next turn can
+			// answer c1 and give a wider one, so [u1] is not final.
+			name: "a window cut before an open call with nothing wider waits",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
+				textEvent("u1", "inv1", 3, "q1"), callEvent("p1", "inv1", 4, "c1"),
+			},
+		},
+		{
+			// inv2 leaves c1 unanswered, so the window through it is [u1]
+			// again: widening has failed to enlarge it.
+			name: "a window cut before an open call that a later turn does not grow is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
+				textEvent("u1", "inv1", 3, "q1"), callEvent("p1", "inv1", 4, "c1"),
+				textEvent("u2", "inv2", 5, "q2"), modelTextEvent("m2", "inv2", 6, "a2"),
+			},
+			wantWindow: []string{"u1"},
+		},
+		{
+			// Every window steps past p1, and each wider one still holds the
+			// last, so the 8-character window waits rather than being paid for
+			// against a 300-character summary.
+			name: "a window past a blocked head waits to widen",
+			cfg:  compaction.Config{CompactionInterval: 2},
+			events: []*session.Event{
+				textEvent("e1", "inv0a", 1, "q0"), textEvent("e2", "inv0b", 2, "a0"),
+				compactionEvent("s0", 3, 1, 2, strings.Repeat("x", 300)),
+				callEvent("p1", "inv1", 4, "c-pending"),
+				textEvent("u2", "inv2", 6, "q2"), modelTextEvent("m2", "inv2", 7, "a2"),
+				textEvent("u3", "inv3", 8, "q3"), modelTextEvent("m3", "inv3", 9, "a3"),
+			},
+		},
+		{
+			// u1 and p2 share an instant, so no window through inv2 or inv3
+			// ends cleanly and both are empty: widening cannot enlarge [u1].
+			name: "a refused window whose wider candidates are empty is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 20)),
+				textEvent("u1", "inv1", 4, "hi"), callEvent("p2", "inv2", 4, "c-p2"), callEvent("p3", "inv3", 5, "c-p3"),
+			},
+			wantWindow: []string{"u1"},
+		},
+		{
+			// A probe record whose text matched s0's, over s0's range, would be
+			// folded into s0 as a correction and leave the window in the prompt.
+			name: "a summary whose text matches the probe's placeholder does not hide the window",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e1", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, "."),
+				textEvent("e2", "inv1", 1, "hello world"),
+			},
+			wantWindow: []string{"e2"},
+		},
+		{
+			// s0 stays in the prompt either way. Counted as removed, its image
+			// made every window in the scope unmeasurable.
+			name: "media in a summary the window keeps is not unmeasured",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: func() []*session.Event {
+				evs := afterSummary(strings.Repeat("x", 20))
+				c := evs[2].Actions.Compaction.CompactedContent
+				c.Parts = append(c.Parts, &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}})
+				return evs
+			}(),
+		},
 	}
 
 	for _, tc := range tests {

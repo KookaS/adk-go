@@ -281,18 +281,17 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // capped: it runs to the newest invocation, so it grows on its own after a
 // refusal (adk-python src/google/adk/apps/compaction.py:946).
 //
-// A window is refused only while widening can still enlarge it. Its end is not
-// always set by the invocation it runs through: the cut at the first branch or
-// isolation-scope change, or before an unanswered call, holds it where it is
-// however far the end moves, because the start does not move. A short root
-// turn followed by a sub-agent's output on its own branch is the ordinary
-// case. Refusing such a window would refuse the same one on every later turn.
-// So a wider candidate that does not strictly contain the refused one is
-// skipped, and when the largest refused window was cut, or a wider candidate
-// failed to enlarge it, it is returned unvetoed, which is what happens without
-// the veto. A refused window that can
-// still grow comes back as nil, to be retried wider once more invocations
-// arrive. The check therefore holds a window back only while it can grow.
+// Widening does not always enlarge the window. The cut at the first branch or
+// isolation-scope change holds it where it is however far the end moves,
+// because the start does not move; a short root turn followed by a
+// sub-agent's output on its own branch is the ordinary case. The cut before an
+// unanswered call holds it too, until the call is answered, which may be
+// never. Refusing a window that cannot grow would refuse the same one on every
+// later turn. So a scope-cut window is summarized as it is when refused. Any
+// other refused window is summarized as it is only once a wider candidate
+// fails to enlarge it: one that does not strictly contain it, or is empty.
+// Otherwise it comes back as nil, to be retried wider once more invocations
+// arrive.
 func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
 		return nil, false
@@ -406,8 +405,8 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	// late-resuming invocation, and it did not recover when the tool answered.
 	//
 	// windowThrough is that window ending with invocation endID. cut reports
-	// that the scope or open-call trim shortened it, so a later end might not
-	// enlarge it.
+	// that the scope trim shortened it, so no later end can enlarge it. The
+	// open-call trims do not count: answering the call lifts them.
 	windowThrough := func(endID string) (window []*session.Event, cut bool) {
 		endPos := position[endID]
 		first, last := -1, -1
@@ -450,19 +449,19 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		// defeating the filters that keep those separate.
 		untrimmed := len(window)
 		window = trimToOneScope(window)
+		cut = len(window) != untrimmed
 
 		if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
-			return trimmed, len(trimmed) != untrimmed
+			return trimmed, cut
 		}
-		window = skipBlockedHead(window)
-		return window, len(window) != untrimmed
+		return skipBlockedHead(window), cut
 	}
 
 	// pinned reports that the largest refused window may never be enlarged:
-	// it was cut, or a wider candidate already failed to enlarge it. A branch
-	// cut stays where it is, and the call a window stopped before may never be
-	// answered, so refusing a pinned window could refuse it on every later
-	// turn.
+	// it was scope-cut, or a wider candidate already failed to enlarge it. A
+	// scope cut stays where it is, and the call a window stopped before may
+	// never be answered, so refusing a pinned window could refuse it on every
+	// later turn.
 	var refused []*session.Event
 	pinned := false
 	for k := interval - 1; k < len(newPositions); k++ {
@@ -471,6 +470,7 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 			if k == interval-1 {
 				return nil, false
 			}
+			pinned = true
 			continue
 		}
 		// A wider candidate that does not enlarge the refused window is not

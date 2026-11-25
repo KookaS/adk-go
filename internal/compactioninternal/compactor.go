@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -50,8 +51,9 @@ func HasTailRetention(cfg *compaction.Config) bool {
 //
 // It returns a nil event, and no error, whenever there is nothing to do: fewer
 // than cfg.CompactionInterval invocations since the last compaction, a window
-// with no self-contained prefix, or a summarizer that declined to produce a
-// summary. Callers treat all three the same way, by leaving history untouched.
+// with no self-contained prefix, a window no larger than the last summary in
+// its scope, or a summarizer that declined to produce a summary. Callers treat
+// all four the same way, by leaving history untouched.
 //
 // The runner calls this after an invocation finishes and all of its events have
 // been persisted; compacting mid-invocation is the tail-retention strategy's
@@ -123,37 +125,71 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 // whole root scope; this measures what the token estimate measures and scopes
 // to the window's branch, so a workflow's branches do not judge each other.
 func worthSummarizing(events []*session.Event) func([]*session.Event) bool {
+	// Every candidate window of one selection is priced against the same
+	// events, so what does not depend on the window is worked out once per
+	// scope rather than once per candidate.
+	type scopeKey struct{ branch, isolation string }
+	type scopePrice struct {
+		latest      *session.Event
+		scoped      []*session.Event
+		before      []*session.Event
+		beforeChars int
+		placeholder string
+	}
+	prices := make(map[scopeKey]*scopePrice)
+	priceScope := func(key scopeKey) *scopePrice {
+		p := &scopePrice{latest: LatestCompactionEventInScope(events, key.branch, key.isolation)}
+		if !HasUsableSummary(p.latest) {
+			return p
+		}
+		longest := 0
+		for _, ev := range events {
+			if ev.Branch != key.branch || ev.IsolationScope != key.isolation {
+				continue
+			}
+			p.scoped = append(p.scoped, ev)
+			if HasUsableSummary(ev) {
+				longest = max(longest, len(strings.Join(utils.TextParts(ev.Actions.Compaction.CompactedContent), "\n")))
+			}
+		}
+		p.scoped = slices.Clip(p.scoped)
+		p.before = Apply(p.scoped)
+		p.beforeChars = promptChars(p.before)
+		// Longer than every summary in the scope, so prompt assembly cannot
+		// fold the probe record into a stored one as a correction of it.
+		p.placeholder = strings.Repeat(".", longest+1)
+		return p
+	}
 	return func(window []*session.Event) bool {
-		branch, isolation := window[0].Branch, window[0].IsolationScope
-		latest := LatestCompactionEventInScope(events, branch, isolation)
-		if !HasUsableSummary(latest) {
+		key := scopeKey{window[0].Branch, window[0].IsolationScope}
+		p, ok := prices[key]
+		if !ok {
+			p = priceScope(key)
+			prices[key] = p
+		}
+		if !HasUsableSummary(p.latest) {
 			return true
 		}
-		// The empty-content record the window would become, so prompt assembly
-		// prices exactly the range and holes the real summary will have,
-		// including any earlier summary it subsumes. Its placeholder text is
+		// The record the window would become, with placeholder text, so prompt
+		// assembly prices exactly the range and holes the real summary will
+		// have, including any earlier summary it subsumes. The placeholder is
 		// subtracted back out below.
-		const placeholder = "."
-		rec, err := newSummaryEvent(window, events, genai.NewContentFromText(placeholder, "model"), nil)
+		rec, err := newSummaryEvent(window, events, genai.NewContentFromText(p.placeholder, "model"), nil)
 		if err != nil {
 			return true
 		}
-		scoped := make([]*session.Event, 0, len(events)+1)
-		for _, ev := range events {
-			if ev.Branch == branch && ev.IsolationScope == isolation {
-				scoped = append(scoped, ev)
-			}
-		}
-		before := Apply(scoped)
-		after := Apply(append(scoped, rec))
-		if hasUnmeasuredPart(removed(before, after)) {
+		after := Apply(append(p.scoped, rec))
+		if hasUnmeasuredPart(removed(p.before, after)) {
 			return true
 		}
-		return promptChars(before)-(promptChars(after)-len(placeholder)) > contentChars([]*genai.Content{latest.Actions.Compaction.CompactedContent})
+		return p.beforeChars-(promptChars(after)-len(p.placeholder)) > contentChars([]*genai.Content{p.latest.Actions.Compaction.CompactedContent})
 	}
 }
 
-// removed returns the events of before that after no longer holds.
+// removed returns the raw events of before that after no longer holds.
+//
+// Summaries are left out: Apply materializes each one afresh, so a summary
+// never matches itself across two calls and would always look removed.
 func removed(before, after []*session.Event) []*session.Event {
 	kept := make(map[*session.Event]bool, len(after))
 	for _, ev := range after {
@@ -161,7 +197,7 @@ func removed(before, after []*session.Event) []*session.Event {
 	}
 	var out []*session.Event
 	for _, ev := range before {
-		if !kept[ev] {
+		if !hasCompaction(ev) && !kept[ev] {
 			out = append(out, ev)
 		}
 	}

@@ -170,11 +170,12 @@ type Config struct {
 	// by the invocations that have arrived since, one at a time, and retried
 	// on later turns, so a summarizer that writes summaries of a roughly fixed
 	// length compacts less often instead of growing the prompt. A summarizer
-	// whose summaries grow with their input can still grow it. The check is
-	// not applied to a window that extending cannot enlarge: one cut short at
-	// a change of branch or before an unanswered tool call is summarized as it
-	// is. The first summary on a branch has nothing to be compared with and is
-	// always written.
+	// whose summaries grow with their input can still grow it. A window cut
+	// short at a change of branch is summarized as it is, since extending
+	// cannot enlarge it. One cut short before an unanswered tool call waits
+	// until an extended window includes the answer, or is summarized as it is
+	// once extending fails to enlarge it. The first summary on a branch has
+	// nothing to be compared with and is always written.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into
