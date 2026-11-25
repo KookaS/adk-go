@@ -287,7 +287,8 @@ func invocationIDOf(ictx agent.InvocationContext) string {
 }
 
 // compactAfterInvocation runs post-invocation sliding-window compaction and
-// persists the summary, if one was produced.
+// persists the summaries it produces, one per branch and isolation scope with
+// enough history to summarize.
 //
 // It runs once an invocation has finished and every event it produced has been
 // appended, so the compactor sees a complete turn.
@@ -326,11 +327,44 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	if compactionctx.FromContext(ctx).AlreadyCompacted() {
 		return nil
 	}
+
+	// One summary covers one branch and isolation scope, so a turn that fans
+	// out to parallel nodes leaves several scopes to summarize. Stopping after
+	// one summary per turn let those pile up faster than they were removed,
+	// and the session grew without bound however compaction was configured.
+	// Passes repeat while each one stores a summary, so a turn ends with its
+	// interval fully summarized, as it does for a single-branch agent.
+	//
+	// Every pass re-reads the session and runs the same race check, plugin
+	// pass, span and repair as the first. Selection only returns a window
+	// holding an event no summary stands in for yet, so each stored summary
+	// makes progress and the loop ends when fewer than CompactionInterval
+	// invocations are left to summarize. The cap is for a pass that stores a
+	// summary covering nothing new, which a plugin can cause by rewriting the
+	// record, and it bounds the summarizer calls one turn can wait on.
+	for range maxSlidingWindowPasses {
+		if stored, err := r.slidingWindowPass(ctx, storedSession, ictx); !stored {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxSlidingWindowPasses bounds the sliding-window summaries one invocation
+// stores. A pass summarizes one branch and isolation scope, so this is the
+// number of scopes per interval that compaction keeps up with: a root plus
+// seven parallel nodes. Each pass is one summarizer call added to the end of
+// Run.
+const maxSlidingWindowPasses = 8
+
+// slidingWindowPass selects one sliding window, summarizes it and stores the
+// summary, and reports whether it stored one.
+func (r *Runner) slidingWindowPass(ctx context.Context, storedSession session.Session, ictx agent.InvocationContext) (stored bool, err error) {
 	// Compaction is an optimisation, so a canceled or expired run should not
 	// spend a model call on it, nor write a summary the caller never waited
 	// for.
 	if ctx.Err() != nil {
-		return nil
+		return false, nil
 	}
 
 	// Re-read rather than reusing the session handle the invocation began with.
@@ -342,15 +376,15 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// goes missing.
 	current, err := r.reloadSession(ctx, storedSession)
 	if err != nil {
-		return fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
+		return false, fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
 	}
 
 	summary, finish, err := compactioninternal.SlidingWindow(ctx, r.compactionConfig, current, invocationIDOf(ictx))
 	if err != nil {
-		return fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
+		return false, fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
 	}
 	if summary == nil {
-		return nil
+		return false, nil
 	}
 
 	// Summarizing takes a model call, which is long enough for another
@@ -360,7 +394,7 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// every later prompt.
 	if ctx.Err() != nil {
 		finish(nil, "the run ended before the summary could be stored")
-		return nil
+		return false, nil
 	}
 	// raced re-reads the session and reports whether anything landed inside the
 	// range since the summary was chosen. It runs twice: here, so a doomed
@@ -393,11 +427,11 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	lost, err := raced()
 	if err != nil {
 		finish(err, "")
-		return fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
+		return false, fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
 	}
 	if lost {
 		discardRaced()
-		return nil
+		return false, nil
 	}
 
 	// Plugins see the summary before it is stored, like every other event the
@@ -422,7 +456,7 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 		modified, err := r.pluginManager.RunOnEventCallback(ictx, summary)
 		if err != nil {
 			finish(err, "")
-			return fmt.Errorf("%w: plugin rejected the summary event: %w", compaction.ErrCompaction, err)
+			return false, fmt.Errorf("%w: plugin rejected the summary event: %w", compaction.ErrCompaction, err)
 		}
 		if modified != nil {
 			// Re-checked, because a replacement did not go through the builder
@@ -432,7 +466,7 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 			if !compactioninternal.SanitizeSummary(modified) {
 				finish(nil, "a plugin left the summary with nothing usable in it")
 				log.Printf("adk: discarding a context compaction summary because a plugin left no usable content in it") //nolint:forbidigo // pre-slog call site
-				return nil
+				return false, nil
 			}
 			summary = modified
 		}
@@ -446,16 +480,16 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	lost, err = raced()
 	if err != nil {
 		finish(err, "")
-		return fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
+		return false, fmt.Errorf("%w: post-invocation: %w", compaction.ErrCompaction, err)
 	}
 	if lost {
 		discardRaced()
-		return nil
+		return false, nil
 	}
 
 	if err := r.sessionService.AppendEvent(ctx, current, summary); err != nil {
 		finish(err, "")
-		return fmt.Errorf("%w: failed to append the summary event: %w", compaction.ErrCompaction, err)
+		return false, fmt.Errorf("%w: failed to append the summary event: %w", compaction.ErrCompaction, err)
 	}
 	finish(nil, "")
 
@@ -483,7 +517,7 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 				len(repair.Actions.Compaction.ExcludedEvents)-len(summary.Actions.Compaction.ExcludedEvents))
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // fromPlugin returns the event a plugin gave back, with the compaction record

@@ -163,6 +163,13 @@ type Config struct {
 	// invocations, so enabling compaction on a session that already has a long
 	// history drains the backlog a window at a time rather than summarizing all
 	// of it in one call.
+	//
+	// Each summary covers one branch and isolation scope. In a workflow that
+	// fans out to parallel nodes, a compaction therefore stores one summary,
+	// and makes one summarizer call, for each scope its invocations touched.
+	// At the end of an invocation the runner repeats compaction while each
+	// pass stores a summary, up to a small fixed number of passes, so a backlog
+	// drains several windows per invocation.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

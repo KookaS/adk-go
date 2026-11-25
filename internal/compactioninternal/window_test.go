@@ -1113,3 +1113,184 @@ func TestWindowNeverEndsBetweenACallAndItsResponse(t *testing.T) {
 		t.Errorf("window %v keeps one of two events sharing a timestamp, so the other is covered but not summarized", ids(got))
 	}
 }
+
+// onScope puts ev on a branch and isolation scope.
+func onScope(ev *session.Event, branch, isolation string) *session.Event {
+	ev.Branch, ev.IsolationScope = branch, isolation
+	return ev
+}
+
+// compactPasses runs selection and stores a summary of what it chose, up to
+// passes times or until it chooses nothing, the way the runner's catch-up loop
+// does at the end of one turn. It returns the windows chosen and the events
+// left raw once the summaries are applied.
+func compactPasses(t *testing.T, all []*session.Event, interval, overlap, passes int) (chosen [][]string, raw []string) {
+	t.Helper()
+	for pass := 1; pass <= passes; pass++ {
+		w := selectSlidingWindow(all, interval, overlap)
+		if len(w) == 0 {
+			break
+		}
+		chosen = append(chosen, ids(w))
+		summary, err := newSummaryEvent(w, all, genai.NewContentFromText("summary", "model"), nil)
+		if err != nil {
+			t.Fatalf("pass %d: newSummaryEvent() error = %v", pass, err)
+		}
+		summary.ID = fmt.Sprintf("s%d", pass)
+		summary.InvocationID = fmt.Sprintf("e-compaction-%d", pass)
+		summary.Timestamp = at(100 + pass)
+		all = append(all, summary)
+	}
+	for _, ev := range Apply(all) {
+		if !hasCompaction(ev) {
+			raw = append(raw, ev.ID)
+		}
+	}
+	return chosen, raw
+}
+
+// TestSlidingWindowSummarizesOneScopePerPass pins that a window covers every
+// event of one branch and isolation scope across the interval, rather than
+// stopping where the scope first changes.
+//
+// Cutting at the first change left a turn that fans out to parallel nodes in
+// one piece per change, and the runner stored one summary per turn, so the
+// backlog grew with every turn. Filtering to one scope takes one summary per
+// scope per interval, and the other scopes' events inside the range stay raw
+// until a summary of their own covers them.
+func TestSlidingWindowSummarizesOneScopePerPass(t *testing.T) {
+	t.Parallel()
+
+	turn := func(inv string, ts int) []*session.Event {
+		return []*session.Event{
+			textEvent(inv+"-q", inv, ts, "question"),
+			onScope(modelTextEvent(inv+"-a", inv, ts+1, "node a"), "fan.node_a", ""),
+			onScope(modelTextEvent(inv+"-b", inv, ts+2, "node b"), "fan.node_b", ""),
+			onScope(modelTextEvent(inv+"-t", inv, ts+3, "task"), "", "task-1"),
+			modelTextEvent(inv+"-r", inv, ts+4, "answer"),
+		}
+	}
+	all := append(turn("inv1", 1), turn("inv2", 10)...)
+
+	if got, want := ids(selectSlidingWindow(all, 2, 0)), []string{"inv1-q", "inv1-r", "inv2-q", "inv2-r"}; !slices.Equal(got, want) {
+		t.Errorf("first window = %v, want every root event of both invocations %v", got, want)
+	}
+
+	chosen, raw := compactPasses(t, all, 2, 0, 10)
+	want := [][]string{
+		{"inv1-q", "inv1-r", "inv2-q", "inv2-r"},
+		{"inv1-a", "inv2-a"},
+		{"inv1-b", "inv2-b"},
+		{"inv1-t", "inv2-t"},
+	}
+	if diff := cmp.Diff(want, chosen); diff != "" {
+		t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
+	}
+	if len(raw) != 0 {
+		t.Errorf("events left raw after every scope was summarized: %v", raw)
+	}
+}
+
+// TestSlidingWindowSkipsAScopeItCannotSummarize pins that a scope holding
+// nothing summarizable yet does not stop the others.
+//
+// node_a's call is awaiting an answer and is the oldest uncovered event, so a
+// window built from the oldest event's scope alone came back empty on every
+// pass, and the root's finished turns behind it were never summarized.
+func TestSlidingWindowSkipsAScopeItCannotSummarize(t *testing.T) {
+	t.Parallel()
+
+	all := []*session.Event{
+		onScope(callEvent("pending", "inv1", 1, "c-pending"), "fan.node_a", ""),
+		textEvent("q1", "inv1", 2, "q1"),
+		modelTextEvent("a1", "inv1", 3, "a1"),
+		textEvent("q2", "inv2", 4, "q2"),
+		modelTextEvent("a2", "inv2", 5, "a2"),
+	}
+	if got, want := ids(selectSlidingWindow(all, 2, 0)), []string{"q1", "a1", "q2", "a2"}; !slices.Equal(got, want) {
+		t.Errorf("selectSlidingWindow() = %v, want the root's finished turns %v", got, want)
+	}
+}
+
+// TestSlidingWindowNeverResummarizesOnlyTheOverlap pins that a window always
+// holds an event no summary stands in for yet.
+//
+// With overlap, the window opens on events an earlier summary already covers,
+// and a run can end up holding nothing else: the self-contained prefix stops
+// inside the overlap when the first new event opens a call nothing has
+// answered, and a scope present only in the overlap has no new events at all.
+// Summarizing such a run again changes nothing, and the runner repeats passes
+// while each stores a summary, so it would spend every pass of every turn on
+// the same window.
+func TestSlidingWindowNeverResummarizesOnlyTheOverlap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		all  []*session.Event
+		want []string
+	}{
+		{
+			name: "prefix stops inside the overlap",
+			all: []*session.Event{
+				textEvent("q1", "inv1", 1, "q1"),
+				modelTextEvent("a1", "inv1", 2, "a1"),
+				compactionEvent("s1", 3, 1, 2, "summary of inv1"),
+				callEvent("pending", "inv2", 4, "c-pending"),
+				textEvent("q3", "inv3", 5, "q3"),
+				modelTextEvent("a3", "inv3", 6, "a3"),
+			},
+			want: []string{"q3", "a3"},
+		},
+		{
+			name: "scope present only in the overlap",
+			all: []*session.Event{
+				onScope(callEvent("y1", "inv1", 1, "c1"), "fan.node_a", ""),
+				onScope(responseEvent("y2", "inv1", 2, "c1"), "fan.node_a", ""),
+				onScope(modelTextEvent("y3", "inv1", 3, "node a"), "fan.node_a", ""),
+				textEvent("q1", "inv1", 4, "q1"),
+				modelTextEvent("a1", "inv1", 5, "a1"),
+				compactionEvent("s1", 6, 1, 5, "summary of inv1"),
+				textEvent("q2", "inv2", 7, "q2"),
+				modelTextEvent("a2", "inv2", 8, "a2"),
+				textEvent("q3", "inv3", 9, "q3"),
+				modelTextEvent("a3", "inv3", 10, "a3"),
+			},
+			want: []string{"q1", "a1", "q2", "a2", "q3", "a3"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ids(selectSlidingWindow(tc.all, 2, 1)); !slices.Equal(got, tc.want) {
+				t.Errorf("selectSlidingWindow() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSlidingWindowDrainsBranchesWithOverlap pins that overlap and a branch
+// change together still let every turn be summarized.
+//
+// The overlapped invocation opens the window, and its first event fixed the
+// scope, so the window was that invocation's root events alone: already
+// summarized, chosen again on every pass, and never reaching the new turns.
+func TestSlidingWindowDrainsBranchesWithOverlap(t *testing.T) {
+	t.Parallel()
+
+	turn := func(inv string, ts int) []*session.Event {
+		return []*session.Event{
+			textEvent(inv+"-q", inv, ts, "question"),
+			onScope(modelTextEvent(inv+"-a", inv, ts+1, "node a"), "fan.node_a", ""),
+			modelTextEvent(inv+"-r", inv, ts+2, "answer"),
+		}
+	}
+	var all []*session.Event
+	for i := 1; i <= 3; i++ {
+		all = append(all, turn(fmt.Sprintf("inv%d", i), i*10)...)
+	}
+	_, raw := compactPasses(t, all, 1, 1, 20)
+	if len(raw) != 0 {
+		t.Errorf("events left raw with overlap 1: %v", raw)
+	}
+}

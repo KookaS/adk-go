@@ -16,6 +16,7 @@ package compactioninternal
 
 import (
 	"fmt"
+	"slices"
 
 	"google.golang.org/genai"
 
@@ -247,21 +248,21 @@ func isSubsumedAmong(i int, rng *session.EventCompaction, at []int, recs []*sess
 // selectSlidingWindow returns the events a sliding-window compaction should
 // summarize, or nil when there is nothing to compact yet.
 //
-// The window is a *contiguous slice* of the event list, from the first event of
-// the oldest invocation being compacted through the last event of the newest.
-// Contiguity is the point: compaction coverage is recorded as an inclusive
-// timestamp range, and the prompt builder drops every event inside that range.
-// Building the window by filtering instead would let an event be skipped by the
-// filter yet still fall inside the range, so it would be dropped from the
-// prompt without ever having been summarized. Slicing makes that unexpressible.
+// The window is taken from a slice of the event list, from the first event of
+// the oldest invocation being compacted through the last event of the newest,
+// and then narrowed to one branch and isolation scope by [pickScopedWindow].
+// Compaction coverage is recorded as an inclusive timestamp range, so every
+// event inside the range that the window leaves out has to be named as a hole,
+// or the prompt builder drops it without it ever having been summarized.
+// newSummaryEvent names those holes by identity against the whole session.
 //
 // Which invocations to cover is decided first, then the slice is taken. An
 // invocation counts as new when it has any event after the most recent
 // compaction boundary. Once interval new invocations exist, the window reaches
 // back overlap further invocations so consecutive summaries share context.
 //
-// nil comes back when fewer than interval new invocations exist, or when the
-// slice has no self-contained prefix left after trimming.
+// nil comes back when fewer than interval new invocations exist, or when no
+// scope in the slice has a self-contained run holding an uncovered event.
 func selectSlidingWindow(events []*session.Event, interval, overlap int) []*session.Event {
 	if interval <= 0 {
 		return nil
@@ -273,7 +274,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	// unusable, and must never be counted as a conversational invocation.
 	//
 	// Asking what is covered, rather than comparing against the newest
-	// compaction's end timestamp, is what stops a stall. A window is trimmed to
+	// compaction's end timestamp, is what stops a stall. A window is narrowed to
 	// one branch and one isolation scope, and when the branch changes inside an
 	// invocation the recorded end stops short of that invocation's last event.
 	// Every later turn then saw the same invocation as new, recomputed a
@@ -321,7 +322,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	// error records nothing, so the next turn recomputes from the same start
 	// over a strictly larger window and is more likely to fail again. Capping
 	// makes a retry the same size as the attempt that failed, and drains any
-	// backlog one bounded window per turn.
+	// backlog one bounded window per pass.
 	// The end is the interval-th invocation that still needs summarizing, not
 	// the interval-th invocation outright.
 	//
@@ -394,6 +395,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	}
 
 	window := make([]*session.Event, 0, last-first+1)
+	// Events in the window no summary stands in for yet, as opposed to ones
+	// overlap pulled back.
+	uncovered := make(map[*session.Event]bool)
 	for off, ev := range events[first : last+1] {
 		// Prior summaries are bookkeeping rather than conversation, and an
 		// event a summary already stands in for is not re-summarized unless
@@ -404,19 +408,73 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 			continue
 		}
 		window = append(window, ev)
+		if !cover.coversAfter(first+off, ev) {
+			uncovered[ev] = true
+		}
 	}
+	return pickScopedWindow(window, uncovered)
+}
 
-	// A summary inherits the branch and isolation scope of what it covers, so
-	// the window has to be homogeneous in both. A contiguous slice of a
-	// multi-agent session routinely spans branches, and summarizing across one
-	// would fold a sub-agent's content into a summary visible to the parent,
-	// defeating the filters that keep those separate.
-	window = trimToOneScope(window)
-
-	if trimmed := longestSelfContainedPrefix(window); len(trimmed) > 0 {
-		return trimmed
+// pickScopedWindow returns the events of window that one summary should cover:
+// those of a single branch and isolation scope, trimmed to a self-contained
+// run that holds at least one event in uncovered. It returns nil when no scope
+// has such a run.
+//
+// A summary inherits the branch and isolation scope of what it covers, so what
+// it covers has to be homogeneous in both. A slice of a multi-agent session
+// routinely spans branches, and summarizing across one would fold a
+// sub-agent's content into a summary visible to the parent, defeating the
+// filters that keep those separate.
+//
+// The window is filtered to one scope rather than cut where the scope first
+// changes. Cutting left a turn that fans out to parallel nodes in as many
+// pieces as it has scope changes, and one summary per turn removed fewer
+// pieces than each turn added, so the backlog grew for the life of the
+// session. Filtering covers every event of the scope across the whole
+// interval in one summary, and the events of other scopes inside its range are
+// recorded as holes, so they stay raw until a summary of their own scope
+// covers them.
+//
+// Scopes are tried in the order they first appear, and a scope whose events
+// cannot be summarized yet, such as one awaiting a tool confirmation, does not
+// stop the others. A run holding only events overlap pulled back is refused:
+// summarizing it again changes nothing, and the caller would pay for it on
+// every pass.
+//
+// adk-python has no equivalent: its sliding window leaves branches mixed in one
+// summary and drops isolated events (apps/compaction.py,
+// _run_compaction_for_sliding_window_config).
+func pickScopedWindow(window []*session.Event, uncovered map[*session.Event]bool) []*session.Event {
+	type scopeKey struct{ branch, isolation string }
+	var keys []scopeKey
+	for _, ev := range window {
+		if key := (scopeKey{ev.Branch, ev.IsolationScope}); !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
 	}
-	return skipBlockedHead(window)
+	hasUncovered := func(run []*session.Event) bool {
+		return slices.ContainsFunc(run, func(ev *session.Event) bool { return uncovered[ev] })
+	}
+	for _, key := range keys {
+		var scoped []*session.Event
+		for _, ev := range window {
+			if ev.Branch == key.branch && ev.IsolationScope == key.isolation {
+				scoped = append(scoped, ev)
+			}
+		}
+		// A prefix can stop inside the overlap, before the first uncovered
+		// event, when that event opens a call nothing has answered. That head
+		// is blocked as surely as an empty prefix, so it gets the same step
+		// past it.
+		run := longestSelfContainedPrefix(scoped)
+		if !hasUncovered(run) {
+			run = skipBlockedHead(scoped)
+		}
+		if hasUncovered(run) {
+			return run
+		}
+	}
+	return nil
 }
 
 // trimToOneScope cuts the window at the first event whose branch or isolation
