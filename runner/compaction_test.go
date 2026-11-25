@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1224,6 +1225,71 @@ func TestRunnerBothStrategiesCoexist(t *testing.T) {
 	if latest := compactioninternal.LatestCompactionEvent(events); latest == nil {
 		t.Error("no surviving compaction event; every summary was subsumed")
 	}
+}
+
+// TestTailRetentionFoldsTheSlidingWindowChain checks that, with both strategies
+// enabled, a tail-retention pass rolls up every sliding-window summary in the
+// prompt rather than only the newest.
+//
+// Seeding only the newest left the older ones beside the new rolling summary
+// for good. The prompt then stayed just over the threshold, so tail retention
+// fired again before every model call: 20 summaries in the prompt and a
+// summarizer call on every turn, measured over 120 turns with this config.
+func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
+	t.Parallel()
+
+	const threshold = 1500 // 6,000 characters at windowModel's 4 characters per token
+	m := &windowModel{replyLen: 100}
+	s := &shapedSummarizer{size: 300}
+	r, _ := newCompactionRunner(t, m, &compaction.Config{
+		CompactionInterval: 2,
+		TokenThreshold:     threshold,
+		EventRetentionSize: 1,
+		Summarizer:         s,
+	})
+
+	const turns, lastTurns = 120, 40
+	folds, recentFolds := 0, 0
+	for i := 1; i <= turns; i++ {
+		before := s.windowsSince(0)
+		if err := swTurn(t, r, "s", userText(i, 100, 0)); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+		// Only tail retention hands summaries to the summarizer: the sliding
+		// window never re-summarizes one. So a window holding one is a fold.
+		folded := slices.ContainsFunc(s.windowsSince(len(before)), func(w string) bool { return strings.Contains(w, summaryMarker) })
+		if !folded {
+			continue
+		}
+		folds++
+		if i > turns-lastTurns {
+			recentFolds++
+		}
+		// The fold ran before this turn's model call, so that call shows what
+		// it left behind.
+		p := m.last()
+		if got := summariesIn(p); got > 2 {
+			t.Errorf("turn %d: prompt after a fold carries %d summaries, want at most 2", i, got)
+		}
+		if p.chars > 4*threshold {
+			t.Errorf("turn %d: prompt after a fold is %d characters, want it back under the %d-character threshold", i, p.chars, 4*threshold)
+		}
+	}
+	if folds == 0 {
+		t.Fatal("tail retention never folded a summary; the test no longer exercises the hand-off")
+	}
+	if recentFolds > lastTurns/4 {
+		t.Errorf("tail retention folded on %d of the last %d turns, want it rare once the chain is rolled up", recentFolds, lastTurns)
+	}
+	t.Logf("folds: %d total, %d in the last %d turns; last prompt %d characters, %d summaries; summarizer calls %d",
+		folds, recentFolds, lastTurns, m.last().chars, summariesIn(m.last()), s.callCount())
+}
+
+// windowsSince returns the windows handed to s from the n-th call on.
+func (s *shapedSummarizer) windowsSince(n int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.windows[n:])
 }
 
 // cancelingSummarizer fails with an error that wraps context.Canceled, which is

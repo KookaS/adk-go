@@ -1198,3 +1198,199 @@ func TestTailRetentionWindowStaysInsideTheTurnsScope(t *testing.T) {
 		t.Errorf("window (-want +got):\n%s", diff)
 	}
 }
+
+// foldAndApply summarizes window the way the compactor does, stores the result
+// after events as record "t", and returns the record and the prompt Apply
+// builds from the session that results.
+func foldAndApply(t *testing.T, events, window []*session.Event) (*session.Event, []string) {
+	t.Helper()
+	summary, err := newSummaryEvent(window, events, genai.NewContentFromText("folded summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	summary.ID, summary.InvocationID, summary.Timestamp = "t", "compaction-t", at(100)
+	return summary, ids(Apply(append(slices.Clone(events), summary)))
+}
+
+// TestTailRetentionFoldsEverySlidingSummary pins that one tail-retention pass
+// leaves one summary when the sliding window has left a chain of them.
+//
+// Seeding only the newest summary gave the new record a range starting at that
+// summary's start, so it could not subsume the older ones and they stayed in
+// every later prompt beside it. With both strategies enabled that kept the
+// prompt over the threshold and paid for a summarizer call on every turn.
+//
+// p sits between the two summaries, covered by neither, and is an unanswered
+// call the window steps past. It is inside the widened range, so it has to be
+// named as a hole and stay raw rather than vanish behind a summary that never
+// described it.
+func TestTailRetentionFoldsEverySlidingSummary(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+		compactionEvent("s1", 3, 1, 2, "summary one"),
+		callEvent("p", "inv2", 4, "pending"),
+		textEvent("c", "inv3", 5, "q3"), modelTextEvent("d", "inv3", 6, "a3"),
+		compactionEvent("s2", 7, 5, 6, "summary two"),
+		textEvent("e", "inv4", 8, "q4"), modelTextEvent("f", "inv4", 9, "a4"),
+		textEvent("g", "inv5", 10, "q5"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	if diff := cmp.Diff([]string{"s1", "s2", "e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s\nevery summary still in the prompt must be seeded, oldest first", diff)
+	}
+	if !window[0].Timestamp.Equal(at(1)) || !window[1].Timestamp.Equal(at(5)) {
+		t.Errorf("seed timestamps = %v, %v, want each seed's range start %v, %v", window[0].Timestamp, window[1].Timestamp, at(1), at(5))
+	}
+
+	record, got := foldAndApply(t, events, window)
+	if diff := cmp.Diff([]session.EventRef{excl("inv2", 4)}, record.Actions.Compaction.ExcludedEvents); diff != "" {
+		t.Errorf("holes (-want +got):\n%s\nonly the pending call is inside the range and summarized by nothing", diff)
+	}
+	if diff := cmp.Diff([]string{"t", "p", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s\nwant one summary, the uncovered call still raw, and the retained tail", diff)
+	}
+}
+
+// TestTailRetentionFoldReachesTheSeedsEnd pins that the folded record's range
+// reaches the end of every seed, not only the window's last event.
+//
+// A seed is stamped at the start of its range. When the window holds only a
+// hole of that seed, the window ends before the seed does, and a range taken
+// from the window alone cannot contain the seed: both summaries then
+// materialize and a and b are described twice.
+func TestTailRetentionFoldReachesTheSeedsEnd(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		textEvent("h", "inv-other", 3, "landed inside s1's range"),
+		modelTextEvent("b", "inv1", 5, "a1"),
+		compactionEvent("s1", 6, 1, 5, "summary one", excl("inv-other", 3)),
+		textEvent("c", "inv2", 7, "q2"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	if diff := cmp.Diff([]string{"s1", "h"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s", diff)
+	}
+	record, got := foldAndApply(t, events, window)
+	if end := record.Actions.Compaction.EndTimestamp; !end.Equal(at(5)) {
+		t.Errorf("folded range ends at %v, want s1's end %v", end, at(5))
+	}
+	if diff := cmp.Diff([]string{"t", "c"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s\nthe folded record must subsume s1", diff)
+	}
+}
+
+// TestTailRetentionDoesNotFoldARecordOverAStraggler pins that a summary is not
+// folded when its range holds an event stored after it that it does not cover.
+//
+// Prompt assembly only lets a record cover events before it in the stream, so
+// x, stored after s1 but stamped inside its range, is raw today. newSummaryEvent
+// reads a seed's range by time alone, so folding s1 would treat x as already
+// represented, leave it out of the holes, and drop it from the prompt with
+// nothing standing in for it.
+func TestTailRetentionDoesNotFoldARecordOverAStraggler(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 5, 6, "summary two"),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		// The live turn's question, stamped before s1's range ended and stored
+		// last. It is held back from the window as the live head.
+		textEvent("x", "inv-live", 2, "the question being answered"),
+	}
+
+	t.Run("left out of the window", func(t *testing.T) {
+		t.Parallel()
+		window := selectTailRetentionWindow(events, 1, TurnScope{InvocationID: "inv-live"})
+		if diff := cmp.Diff([]string{"s2", "e"}, ids(window)); diff != "" {
+			t.Fatalf("window (-want +got):\n%s\ns1's range claims x, which nothing summarized, so s1 must not be folded", diff)
+		}
+		_, got := foldAndApply(t, events, window)
+		if !slices.Contains(got, "x") {
+			t.Errorf("prompt after the fold = %v, want x still raw", got)
+		}
+	})
+
+	// When the window summarizes x itself, the new record describes it and
+	// s1 can be folded after all.
+	t.Run("summarized by the window", func(t *testing.T) {
+		t.Parallel()
+		window := selectTailRetentionWindow(events, 0, TurnScope{})
+		if diff := cmp.Diff([]string{"s1", "s2", "e", "f", "x"}, ids(window)); diff != "" {
+			t.Fatalf("window (-want +got):\n%s", diff)
+		}
+		_, got := foldAndApply(t, events, window)
+		if diff := cmp.Diff([]string{"t"}, got); diff != "" {
+			t.Errorf("prompt after the fold (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// TestTailRetentionDoesNotFoldACorrectedRangeWithSplitHoles pins that a range
+// whose corrections disagree about its holes is left unfolded.
+//
+// c1 and c2 both correct s, each naming a different straggler, and prompt
+// assembly honors the union. Seeding c2's stored range would count x1 as
+// represented and drop it. Seeding the union would give the new record a hole
+// c2 does not name, so it could not subsume c2 and a and b would be summarized
+// twice in one prompt.
+func TestTailRetentionDoesNotFoldACorrectedRangeWithSplitHoles(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 4, "a1"),
+		compactionEvent("s", 5, 1, 4, "summary"),
+		callEvent("x1", "inv-x1", 2, "pending1"),
+		compactionEvent("c1", 6, 1, 4, "summary", excl("inv-x1", 2)),
+		callEvent("x2", "inv-x2", 3, "pending2"),
+		compactionEvent("c2", 7, 1, 4, "summary", excl("inv-x2", 3)),
+		textEvent("e", "inv2", 8, "q2"), modelTextEvent("f", "inv2", 9, "a2"),
+		textEvent("g", "inv3", 10, "q3"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	if diff := cmp.Diff([]string{"e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s", diff)
+	}
+	_, got := foldAndApply(t, events, window)
+	if diff := cmp.Diff([]string{"c2", "x1", "x2", "t", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s\nwant each straggler raw and each summary once", diff)
+	}
+}
+
+// TestTailRetentionDoesNotFoldIntoAnAncestorsWindow pins that the turn's own
+// summaries are not folded into a window drawn from an ancestor branch.
+//
+// root.A sees root's events, so its window can open on them. Folding SA in
+// would give the new record SA's branch, taken from its first event, and a
+// root.A summary would stand for root's events, which root's own prompt cannot
+// see.
+func TestTailRetentionDoesNotFoldIntoAnAncestorsWindow(t *testing.T) {
+	t.Parallel()
+
+	onBranch := func(ev *session.Event, branch string) *session.Event {
+		ev.Branch = branch
+		return ev
+	}
+	events := []*session.Event{
+		onBranch(textEvent("a1", "invA", 1, "A one"), "root.A"),
+		onBranch(modelTextEvent("a2", "invA", 2, "A two"), "root.A"),
+		onBranch(compactionEvent("SA", 3, 1, 2, "summary of A"), "root.A"),
+		onBranch(textEvent("r1", "invR", 4, "root one"), "root"),
+		onBranch(modelTextEvent("r2", "invR", 5, "root two"), "root"),
+		onBranch(textEvent("r3", "invR2", 6, "root three"), "root"),
+	}
+
+	got := ids(selectTailRetentionWindow(events, 1, TurnScope{Branch: "root.A"}))
+	if diff := cmp.Diff([]string{"r1", "r2"}, got); diff != "" {
+		t.Errorf("window (-want +got):\n%s\nroot.A's summary must not be folded into root's events", diff)
+	}
+}

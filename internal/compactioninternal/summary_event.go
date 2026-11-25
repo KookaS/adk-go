@@ -80,12 +80,19 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	// because stretching the interval past the window's own endpoints would
 	// swallow events that were never summarized.
 	start, end := events[0].Timestamp, events[0].Timestamp
-	for _, ev := range events[1:] {
+	for _, ev := range events {
 		if ev.Timestamp.Before(start) {
 			start = ev.Timestamp
 		}
 		if ev.Timestamp.After(end) {
 			end = ev.Timestamp
+		}
+		// A rolled-up summary is stamped at the start of its range, but the
+		// new range has to reach its end too, or it cannot contain the record
+		// and subsume it. The window can end before a seed does when all it
+		// holds is a hole inside that seed's range.
+		if c := ev.Actions.Compaction; c != nil && c.EndTimestamp.After(end) {
+			end = c.EndTimestamp
 		}
 	}
 
