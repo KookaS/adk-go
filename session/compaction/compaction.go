@@ -26,27 +26,32 @@
 // Sliding window replaces each group of invocations with one summary, but by
 // default summaries are never themselves re-summarized. Prompt size therefore
 // still grows with conversation length, at a reduced constant factor rather
-// than being bounded.
+// than being bounded. A long enough session stops fitting the model's context
+// window, and from then on every turn fails. A failed turn does not compact,
+// so the session does not recover by itself.
 //
 // Tail retention is what bounds it: each new summary is seeded with the
-// previous one, so history stays as a single rolling summary plus a raw tail.
+// previous ones, so history stays as a single rolling summary plus a raw tail.
 // An agent that needs a genuine ceiling on prompt size should enable it.
 //
 // A sliding window can be bounded too, by setting MaxSummaryTokens. Once the
-// summaries of one branch hold more than that many tokens, the next window
-// rolls them up together with its new invocations, at no extra summarizer
-// call. The prompt then stays under about MaxSummaryTokens plus one summary
-// and CompactionInterval invocations, and pays the recall cost described
-// below each time it rolls up.
+// summaries of one branch and isolation scope hold more than that many
+// tokens, the next window in that scope rolls them up together with its new
+// invocations, at no extra summarizer call. Each scope's summaries then stay
+// under about MaxSummaryTokens plus one summary, and pay the recall cost
+// described below each time they roll up. This is a bound per scope rather
+// than a ceiling on the prompt: a prompt that sees several scopes, such as a
+// root agent's, carries each scope's summaries, and raw events left between
+// summaries are not counted.
 //
 // # What bounding costs
 //
 // Bounding the prompt and remembering everything are not both available, and
 // the difference between the two strategies above is exactly that trade. Tail
 // retention recompresses its own summary on every pass, so a value stated early
-// has to survive all of them. The sliding window never re-summarizes, so its
-// summaries do not decay -- and that is the same property that keeps it from
-// bounding.
+// has to survive all of them. The sliding window never re-summarizes unless
+// MaxSummaryTokens is set, so its summaries do not decay -- and that is the
+// same property that keeps it from bounding.
 //
 // The loss, when it happens, is not gradual. Each pass either copies a value
 // forward or generalizes it to its label -- "the deployment region" in place of
@@ -81,8 +86,8 @@
 // when more events have accumulated since the last sliding-window compaction
 // than EventRetentionSize holds back. A short interval keeps that number small,
 // and with a large retention size it never reaches it: tail retention never
-// runs, and the prompt grows with the conversation as though it were not
-// configured at all.
+// runs, and unless MaxSummaryTokens is set the prompt grows with the
+// conversation as though it were not configured at all.
 //
 // Measured end to end over 60 turns, with a summary of about 500 characters:
 //
@@ -159,7 +164,8 @@ var ErrCompaction = errors.New("context compaction failed")
 // sliding window consumes the events tail retention would otherwise summarize,
 // so tail retention only fires when more events accumulate between windows than
 // EventRetentionSize holds back. A short interval with a large retention size
-// leaves it permanently idle and the prompt unbounded. See the package
+// leaves it permanently idle, and the prompt unbounded unless MaxSummaryTokens
+// is set. See the package
 // documentation for the measurements. Tail retention alone needs no such
 // arithmetic.
 type Config struct {
