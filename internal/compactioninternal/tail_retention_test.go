@@ -1433,7 +1433,7 @@ func TestTailRetentionDoesNotFoldOverAnEventBetweenARecordAndItsCorrection(t *te
 // from another isolation scope is not folded into the turn's window.
 //
 // The window is drawn only from the turn's own scope, so the seed filter is
-// the one place a record from another scope is kept out. Folding SB in would
+// what keeps a record from another scope out of the fold. Folding SB in would
 // make SB the window's first element, so the new record would take task-b's
 // scope and put task-a's content into a task-b summary.
 func TestTailRetentionDoesNotSeedFromAnotherIsolationScope(t *testing.T) {
@@ -1543,6 +1543,107 @@ func TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope(t *testing.T) {
 	got := ids(selectTailRetentionWindow(all, 1, TurnScope{IsolationScope: "task-b"}))
 	if diff := cmp.Diff([]string{"x", "b1", "b2"}, got); diff != "" {
 		t.Errorf("task-b window after the fold (-want +got):\n%s\nx is raw in task-b's prompt, so task-b must still offer it", diff)
+	}
+}
+
+// TestTailRetentionFoldsARecordAnotherScopesFoldSpans pins that a record from
+// another isolation scope does not subsume one of the turn's own records when
+// the seeds are chosen.
+//
+// rb summarizes x in task-b. The unscoped fold t spans rb's range with no hole,
+// so judged across the whole session t subsumes rb. task-b's prompt never
+// applies t, so rb is still there; leaving it out of the seeds kept it beside
+// task-b's next rolling summary for good.
+func TestTailRetentionFoldsARecordAnotherScopesFoldSpans(t *testing.T) {
+	t.Parallel()
+
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		inB(textEvent("x", "inv-x", 2, "another scope's event")),
+		inB(compactionEvent("rb", 4, 2, 2, "task-b summary")),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 5, 6, "summary two"),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		textEvent("g", "inv4", 10, "q4"),
+		inB(textEvent("b1", "invB1", 11, "B one")), inB(modelTextEvent("b2", "invB1", 12, "B two")),
+		inB(textEvent("b3", "invB2", 13, "B three")),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	summary, err := newSummaryEvent(window, events, genai.NewContentFromText("folded summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	summary.ID, summary.Timestamp = "t", at(100)
+	if holes := summary.Actions.Compaction.ExcludedEvents; len(holes) != 0 {
+		t.Fatalf("holes = %v, want none: the test needs t to span rb's range whole", holes)
+	}
+	all := append(slices.Clone(events), summary)
+	got := ids(selectTailRetentionWindow(all, 1, TurnScope{IsolationScope: "task-b"}))
+	if diff := cmp.Diff([]string{"rb", "b1", "b2"}, got); diff != "" {
+		t.Errorf("task-b window after the unscoped fold (-want +got):\n%s\nrb is still in task-b's prompt, so task-b must fold it", diff)
+	}
+}
+
+// TestTailRetentionDoesNotReadAnotherScopesRecordAsACorrection pins that a
+// record from another isolation scope with the same range and summary is not
+// grouped with one of the turn's own records as its correction.
+//
+// Grouped, rb takes u's earlier stream position, so it appears to claim x,
+// which sits after u, and is refused for good although rb summarized x.
+func TestTailRetentionDoesNotReadAnotherScopesRecordAsACorrection(t *testing.T) {
+	t.Parallel()
+
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
+	events := []*session.Event{
+		compactionEvent("u", 3, 1, 3, "same summary"),
+		inB(textEvent("x", "inv-x", 2, "task-b event")),
+		inB(compactionEvent("rb", 4, 1, 3, "same summary")),
+		inB(textEvent("b1", "invB1", 5, "B one")), inB(modelTextEvent("b2", "invB1", 6, "B two")),
+		inB(textEvent("b3", "invB2", 7, "B three")),
+	}
+
+	got := ids(selectTailRetentionWindow(events, 1, TurnScope{IsolationScope: "task-b"}))
+	if diff := cmp.Diff([]string{"rb", "b1", "b2"}, got); diff != "" {
+		t.Errorf("task-b window (-want +got):\n%s\nu is not in task-b's prompt, so it is not a correction of rb", diff)
+	}
+}
+
+// TestTailRetentionFoldsARecordASiblingBranchSupersedes pins that a record on a
+// sibling branch does not subsume one of the branch's own records when the
+// seeds are chosen.
+//
+// SB covers SA's range and sits later, so judged across the whole session SB
+// subsumes SA. root.A's prompt never shows SB, so SA is still there; leaving it
+// out of the seeds kept it beside root.A's next rolling summary for good.
+func TestTailRetentionFoldsARecordASiblingBranchSupersedes(t *testing.T) {
+	t.Parallel()
+
+	onBranch := func(ev *session.Event, branch string) *session.Event {
+		ev.Branch = branch
+		return ev
+	}
+	events := []*session.Event{
+		onBranch(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+		onBranch(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+		onBranch(compactionEvent("SA", 3, 1, 2, "summary of A"), "root.A"),
+		onBranch(compactionEvent("SB", 4, 1, 2, "summary of B"), "root.B"),
+		onBranch(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+		onBranch(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+		onBranch(textEvent("a5", "invA3", 7, "A five"), "root.A"),
+	}
+
+	got := ids(selectTailRetentionWindow(events, 1, TurnScope{Branch: "root.A"}))
+	if diff := cmp.Diff([]string{"SA", "a3", "a4"}, got); diff != "" {
+		t.Errorf("root.A window (-want +got):\n%s\nSA is still in root.A's prompt, so root.A must fold it", diff)
 	}
 }
 

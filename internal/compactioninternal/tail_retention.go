@@ -489,12 +489,16 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 		inWindow[ev] = struct{}{}
 	}
 	var folds []keptRange
-	for _, k := range survivingRecords(events) {
+	// Which records survive is judged among the records this turn's prompt
+	// applies, as prompt assembly judges it. Judged across the whole session,
+	// another scope's or a sibling branch's record could subsume one of this
+	// scope's, or read as a correction of it, and keep it out of the seeds
+	// while the prompt still shows it, as a second summary for good.
+	for _, k := range survivingRecordsIn(events, scope.visible) {
 		rec := events[k.src]
 		// Scoped to the window's own branch and isolation scope: a sibling's
-		// summary is not this one's to fold. The window is already confined to
-		// the turn's scope, so this is the only place a record from another
-		// isolation scope is kept out.
+		// summary is not this one's to fold, and an ancestor branch's record,
+		// which the turn can see, is not either.
 		if rec.Branch != scope.Branch || rec.IsolationScope != scope.IsolationScope {
 			continue
 		}

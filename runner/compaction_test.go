@@ -1268,14 +1268,15 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 		// window never re-summarizes one. So a window holding one is a fold.
 		folded := slices.ContainsFunc(s.windowsSince(len(before)), func(w string) bool { return strings.Contains(w, summaryMarker) })
 		// Every call stays bounded, not only the one right after a fold. The
-		// bound is one turn above the threshold rather than the threshold: a
-		// turn can cross it just after the sliding window has summarized
-		// everything before the retained tail, which leaves tail retention no
-		// raw window to fold into until the next turn adds one. The summary
-		// count is not bounded between folds, since the sliding window grows
-		// the chain again on every interval.
-		if got := m.last().chars; got > 4*threshold+turnChars {
-			t.Errorf("turn %d: prompt is %d characters, want at most one turn (%d characters) over the %d-character threshold", i, got, turnChars, 4*threshold)
+		// bound is less than one turn above the threshold rather than the
+		// threshold: a turn can cross it just after the sliding window has
+		// summarized everything before the retained tail, which leaves tail
+		// retention no raw window to fold into until the next turn adds one.
+		// Seeding only the newest summary leaves the prompt a full turn over,
+		// which this rejects. The summary count is not bounded between folds,
+		// since the sliding window grows the chain again on every interval.
+		if got := m.last().chars; got >= 4*threshold+turnChars {
+			t.Errorf("turn %d: prompt is %d characters, want less than one turn (%d characters) over the %d-character threshold", i, got, turnChars, 4*threshold)
 		}
 		if !folded {
 			continue
