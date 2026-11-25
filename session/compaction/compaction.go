@@ -23,24 +23,24 @@
 //
 // # What each strategy achieves
 //
-// Sliding window replaces each group of invocations with one summary, but by
-// default summaries are never themselves re-summarized. Prompt size therefore
-// still grows with conversation length, at a reduced constant factor rather
-// than being bounded. A long enough session stops fitting the model's context
-// window, and from then on every turn fails. A failed turn does not compact,
-// so the session does not recover by itself.
+// Sliding window replaces each group of invocations with one summary. By
+// default each window also rolls up the summaries before it, so every branch
+// keeps a single rolling summary. Setting MaxSummaryTokens lets summaries
+// accumulate up to that many tokens before they are rolled up, which keeps
+// their detail longer, and the prompt then stays under about MaxSummaryTokens
+// plus one summary and CompactionInterval invocations. Rolling up costs no
+// extra summarizer call, and pays the recall cost described below each time.
 //
-// Tail retention is what bounds it: each new summary is seeded with the
+// A negative MaxSummaryTokens turns rolling up off: summaries are never
+// re-summarized, and prompt size grows with conversation length at a reduced
+// constant factor. A long enough session then stops fitting the model's
+// context window, and from then on every turn fails. A failed turn does not
+// compact, so the session does not recover by itself.
+//
+// Tail retention bounds the prompt too: each new summary is seeded with the
 // previous one, so history stays as a single rolling summary plus a raw tail.
-// An agent that needs a genuine ceiling on prompt size should enable it, or
-// set MaxSummaryTokens alongside the sliding window.
-//
-// A sliding window can be bounded too, by setting MaxSummaryTokens. Once the
-// summaries of one branch hold more than that many tokens, the next window
-// rolls them up together with its new invocations, at no extra summarizer
-// call. The prompt then stays under about MaxSummaryTokens plus one summary
-// and CompactionInterval invocations, and pays the recall cost described
-// below each time it rolls up.
+// It runs inside a turn, so it is also the strategy that catches a single long
+// turn.
 //
 // # What bounding costs
 //
@@ -190,9 +190,7 @@ type Config struct {
 	OverlapSize int
 
 	// MaxSummaryTokens bounds the summaries a sliding window leaves in the
-	// prompt. Zero, the default, sets no bound: summaries are never
-	// re-summarized, so each window adds one and the prompt grows with the
-	// length of the conversation. Only meaningful alongside CompactionInterval.
+	// prompt. Only meaningful alongside CompactionInterval.
 	//
 	// When positive, a sliding-window compaction first adds up the summaries
 	// already standing in for the branch and isolation scope it is about to
@@ -200,6 +198,14 @@ type Config struct {
 	// the Summarizer together with the new turns. The one summary that comes
 	// back replaces all of them. Summaries left by tail retention in the same
 	// scope count and are rolled up too.
+	//
+	// Zero, the default, rolls them up on every sliding-window compaction, so
+	// each branch keeps a single rolling summary, the way tail retention does.
+	// A negative value sets no bound: summaries are never re-summarized, so
+	// each window adds one and the prompt grows with the length of the
+	// conversation until it no longer fits the model's context window. That
+	// was the only behavior before this field existed, and it is what
+	// adk-python does.
 	//
 	// Tokens are estimated from the summaries' text at four characters per
 	// token, the same approximation tail retention uses before a model has
@@ -288,13 +294,10 @@ func (c *Config) Validate() error {
 	if c.EventRetentionSize < 0 {
 		return fmt.Errorf("EventRetentionSize must not be negative, got %d", c.EventRetentionSize)
 	}
-	if c.MaxSummaryTokens < 0 {
-		return fmt.Errorf("MaxSummaryTokens must not be negative, got %d", c.MaxSummaryTokens)
-	}
 	if c.OverlapSize > 0 && c.CompactionInterval == 0 {
 		return fmt.Errorf("OverlapSize is set to %d but CompactionInterval is 0, so sliding-window compaction never runs", c.OverlapSize)
 	}
-	if c.MaxSummaryTokens > 0 && c.CompactionInterval == 0 {
+	if c.MaxSummaryTokens != 0 && c.CompactionInterval == 0 {
 		return fmt.Errorf("MaxSummaryTokens is set to %d but CompactionInterval is 0, so sliding-window compaction never runs", c.MaxSummaryTokens)
 	}
 	if c.TokenThreshold > 0 && c.EventRetentionSize == 0 {

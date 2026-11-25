@@ -837,6 +837,8 @@ func TestCompactionOverlapWidensTheStoredRange(t *testing.T) {
 
 	// secondRangeStartsBeforeFirstEnds runs three turns at interval 1 and
 	// reports whether the second stored range reaches back into the first.
+	// Rolling up is off: a rolled-up summary spans the one before it whatever
+	// the overlap, which is not what this measures.
 	secondRangeStartsBeforeFirstEnds := func(t *testing.T, overlap int) bool {
 		t.Helper()
 
@@ -844,6 +846,7 @@ func TestCompactionOverlapWidensTheStoredRange(t *testing.T) {
 		r, svc := newCompactionRunner(t, &scriptedModel{replyFmt: "answer %d"}, &compaction.Config{
 			CompactionInterval: 1,
 			OverlapSize:        overlap,
+			MaxSummaryTokens:   -1,
 			Summarizer:         &recordingSummarizer{summary: "SUMMARY"},
 		})
 		for i := range 3 {

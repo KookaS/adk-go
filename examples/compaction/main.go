@@ -21,10 +21,11 @@
 //
 //   - Sliding window fires after every CompactionInterval completed turns. It
 //     replaces each group of turns with one summary, a constant-factor
-//     reduction. By default summaries are never re-summarized, so the prompt
-//     still grows with the length of the conversation until it no longer fits
-//     the model's context window. Setting MaxSummaryTokens rolls the summaries
-//     up into one once they pass that budget, which bounds it.
+//     reduction, and by default rolls the previous summary into the new one,
+//     so history stays one rolling summary. MaxSummaryTokens lets summaries
+//     accumulate up to that budget first; a negative value never rolls them
+//     up, and the prompt then grows until it no longer fits the model's
+//     context window.
 //   - Tail retention fires mid-turn once a prompt reaches TokenThreshold, and
 //     keeps one rolling summary plus the most recent events. It puts a
 //     ceiling on prompt size, and also catches a single long turn.
@@ -104,12 +105,10 @@ func main() {
 			CompactionInterval: 2,
 			OverlapSize:        1,
 
-			// Without a budget the summaries pile up, one per two turns, for
-			// the life of the session, and a long enough session stops fitting
-			// the model's context window. Uncomment this to put a ceiling on
-			// them: once they hold more than about 2,000 tokens, the next
-			// compaction rolls them up into one summary along with the new
-			// turns, at the cost of recompressing what they said.
+			// Left at zero, each compaction rolls the previous summary into the
+			// new one. Uncomment this to let summaries accumulate until they
+			// hold more than about 2,000 tokens before they are rolled up,
+			// which recompresses what they said less often.
 			//
 			//	MaxSummaryTokens: 2_000,
 
