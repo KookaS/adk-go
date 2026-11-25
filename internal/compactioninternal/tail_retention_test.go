@@ -1394,3 +1394,179 @@ func TestTailRetentionDoesNotFoldIntoAnAncestorsWindow(t *testing.T) {
 		t.Errorf("window (-want +got):\n%s\nroot.A's summary must not be folded into root's events", diff)
 	}
 }
+
+// TestTailRetentionDoesNotFoldOverAnEventBetweenARecordAndItsCorrection pins
+// that the straggler scan starts at the earliest record of a correction group,
+// not at the surviving correction.
+//
+// y, the live turn's question, lands after s and before c, stamped inside the
+// range. c corrects s for z but does not name y, so y is raw today. Scanning
+// from c's position misses y, folds c, and drops y behind a summary that never
+// described it.
+func TestTailRetentionDoesNotFoldOverAnEventBetweenARecordAndItsCorrection(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 4, "a1"),
+		compactionEvent("s", 5, 1, 4, "summary"),
+		callEvent("z", "inv-z", 2, "pending"),
+		textEvent("y", "inv-live", 3, "the question being answered"),
+		compactionEvent("c", 6, 1, 4, "summary", excl("inv-z", 2)),
+		textEvent("e", "inv2", 8, "q2"), modelTextEvent("f", "inv2", 9, "a2"),
+		textEvent("g", "inv3", 10, "q3"),
+	}
+	if before := ids(Apply(events)); !slices.Contains(before, "y") {
+		t.Fatalf("prompt before the fold = %v, want y raw; the case no longer sets up a straggler", before)
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{InvocationID: "inv-live"})
+	if diff := cmp.Diff([]string{"e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s\nc's range claims y, which nothing summarized, so c must not be folded", diff)
+	}
+	_, got := foldAndApply(t, events, window)
+	if diff := cmp.Diff([]string{"c", "z", "y", "t", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s\nwant y still raw", diff)
+	}
+}
+
+// TestTailRetentionDoesNotSeedFromAnotherIsolationScope pins that a summary
+// from another isolation scope is not folded into the turn's window.
+//
+// The window is drawn only from the turn's own scope, so the seed filter is
+// the one place a record from another scope is kept out. Folding SB in would
+// put task-b's content into a task-a summary.
+func TestTailRetentionDoesNotSeedFromAnotherIsolationScope(t *testing.T) {
+	t.Parallel()
+
+	in := func(ev *session.Event, scope string) *session.Event {
+		ev.IsolationScope = scope
+		return ev
+	}
+	events := []*session.Event{
+		in(textEvent("b1", "invB", 1, "B one"), "task-b"),
+		in(modelTextEvent("b2", "invB", 2, "B two"), "task-b"),
+		in(compactionEvent("SB", 3, 1, 2, "summary of task-b"), "task-b"),
+		in(textEvent("a1", "invA", 4, "A one"), "task-a"),
+		in(modelTextEvent("a2", "invA", 5, "A two"), "task-a"),
+		in(textEvent("a3", "invA2", 6, "A three"), "task-a"),
+	}
+
+	got := ids(selectTailRetentionWindow(events, 1, TurnScope{IsolationScope: "task-a"}))
+	if diff := cmp.Diff([]string{"a1", "a2"}, got); diff != "" {
+		t.Errorf("window (-want +got):\n%s\ntask-b's summary must not be folded into task-a's", diff)
+	}
+}
+
+// TestTailRetentionFoldsARecordWhoseStragglerAnotherFoldCovers pins that a
+// straggler already summarized by another record being folded does not keep a
+// record out of the fold.
+//
+// x lands after s1 inside its range, and s2 covers it. Both are folded, so the
+// new record describes x through s2. Refusing s1 here left it beside the
+// rolling summary on every later pass, since x stays after s1 for good.
+func TestTailRetentionFoldsARecordWhoseStragglerAnotherFoldCovers(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		textEvent("x", "inv-x", 2, "straggler"),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 2, 6, "summary two", excl("inv1", 3)),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		textEvent("g", "inv4", 10, "q4"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	if diff := cmp.Diff([]string{"s1", "s2", "e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s\ns2 covers x and is folded too, so s1 can be folded", diff)
+	}
+	record, got := foldAndApply(t, events, window)
+	if holes := record.Actions.Compaction.ExcludedEvents; len(holes) != 0 {
+		t.Errorf("holes = %v, want none: every event in the range is summarized by a seed or the window", holes)
+	}
+	if diff := cmp.Diff([]string{"t", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s", diff)
+	}
+}
+
+// TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope pins that an
+// event from another isolation scope inside a record's range does not keep the
+// record out of the fold.
+//
+// Prompt assembly filters on exact isolation scope before applying any record,
+// so x never shares a prompt with s1 or the record that folds it, and covering
+// it by range loses nothing.
+func TestTailRetentionFoldsOverAStragglerInAnotherIsolationScope(t *testing.T) {
+	t.Parallel()
+
+	x := textEvent("x", "inv-x", 2, "another scope's event")
+	x.IsolationScope = "task-b"
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		x,
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 5, 6, "summary two"),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		textEvent("g", "inv4", 10, "q4"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{})
+	if diff := cmp.Diff([]string{"s1", "s2", "e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s\nx is in another scope, so it must not keep s1 out of the fold", diff)
+	}
+	summary, err := newSummaryEvent(window, events, genai.NewContentFromText("folded summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	summary.ID, summary.Timestamp = "t", at(100)
+	all := append(slices.Clone(events), summary)
+	inScope := func(scope string) []*session.Event {
+		var out []*session.Event
+		for _, ev := range all {
+			if ev.IsolationScope == scope {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	if diff := cmp.Diff([]string{"t", "g"}, ids(Apply(inScope("")))); diff != "" {
+		t.Errorf("unscoped prompt after the fold (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"x"}, ids(Apply(inScope("task-b")))); diff != "" {
+		t.Errorf("task-b prompt after the fold (-want +got):\n%s", diff)
+	}
+}
+
+// TestTailRetentionDropsAFoldWhoseCoverWasDropped pins that a record relying
+// on another to represent its straggler is not folded once that other record
+// is itself left out.
+//
+// s1 can be folded only because s2 covers x. s2 claims y, the live question,
+// which nothing summarized, so s2 stays out, and with it the only thing that
+// described x for the new record. Folding s1 alone would cover x with a
+// summary built from neither x nor s2.
+func TestTailRetentionDropsAFoldWhoseCoverWasDropped(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, "summary one"),
+		textEvent("x", "inv-x", 2, "straggler"),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		compactionEvent("s2", 7, 2, 6, "summary two", excl("inv1", 3)),
+		textEvent("y", "inv-live", 4, "the question being answered"),
+		textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+		textEvent("g", "inv4", 10, "q4"),
+	}
+
+	window := selectTailRetentionWindow(events, 1, TurnScope{InvocationID: "inv-live"})
+	if diff := cmp.Diff([]string{"e", "f"}, ids(window)); diff != "" {
+		t.Fatalf("window (-want +got):\n%s\nneither s2, which claims y, nor s1, which needs s2 for x, can be folded", diff)
+	}
+	_, got := foldAndApply(t, events, window)
+	if diff := cmp.Diff([]string{"s1", "s2", "y", "t", "g"}, got); diff != "" {
+		t.Errorf("prompt after the fold (-want +got):\n%s", diff)
+	}
+}

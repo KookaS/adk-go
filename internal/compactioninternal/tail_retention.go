@@ -336,9 +336,9 @@ func EstimateTokensFromContents(contents []*genai.Content) int {
 // retentionSize, which stay raw so the model keeps immediate continuity, and
 // trims the result with longestSelfContainedPrefix.
 //
-// Every summary still shown for this scope is prepended to the window, so the
-// new summary covers and supersedes all of them. That keeps history as one
-// rolling summary plus a raw tail, rather than an ever-growing chain of
+// Every in-scope summary that can be folded safely is prepended to the window,
+// so the new summary covers and supersedes all of them. That keeps history as
+// one rolling summary plus a raw tail, rather than an ever-growing chain of
 // summaries.
 func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope TurnScope) []*session.Event {
 	if retentionSize < 0 {
@@ -460,14 +460,14 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 	return append(rollingSeeds(events, window, scope), window...)
 }
 
-// rollingSeeds returns one seed per summary prompt assembly would show for
-// scope, in stream order, for a tail-retention window to fold in.
+// rollingSeeds returns one seed per in-scope summary that can be folded safely,
+// in stream order, for a tail-retention window to fold in.
 //
-// Every surviving summary is folded, not just the newest. With both strategies
+// Every such summary is folded, not just the newest. With both strategies
 // enabled the sliding window leaves a chain of summaries, and seeding only the
 // newest left the rest in the prompt for good: the new record's range started
 // at the newest summary's start and could not subsume the older ones, so the
-// prompt stayed over the threshold and every later model call paid for another
+// prompt stayed over the threshold and every later turn paid for another
 // summarizer call. adk-python seeds only the newest
 // (src/google/adk/apps/compaction.py, _events_to_compact_for_token_threshold);
 // it has the same chain, and this deliberately diverges to keep tail retention
@@ -488,11 +488,13 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 	for _, ev := range window {
 		inWindow[ev] = struct{}{}
 	}
-	var seeds []*session.Event
+	var folds []keptRange
 	for _, k := range survivingRecords(events) {
 		rec := events[k.src]
-		// Scoped to the window's own branch: a sibling branch's summary is not
-		// this one's to fold.
+		// Scoped to the window's own branch and isolation scope: a sibling's
+		// summary is not this one's to fold. The window is already confined to
+		// the turn's scope, so this is the only place a record from another
+		// isolation scope is kept out.
 		if rec.Branch != scope.Branch || rec.IsolationScope != scope.IsolationScope {
 			continue
 		}
@@ -500,14 +502,20 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 		// and prompt assembly folds them in. Seeding the stored range would
 		// count those stragglers as represented and drop them; seeding the
 		// folded one gives the new record holes the stored record lacks, so it
-		// cannot subsume it and both summaries stay. Leaving it unfolded keeps
-		// the new range clear of it.
+		// cannot subsume it and both summaries stay. So the record is not
+		// folded: it stays in the prompt as its own summary, and the events it
+		// covers that fall inside the new range are named as holes of the new
+		// record, since no seed represents them.
 		if k.rng != rec.Actions.Compaction {
 			continue
 		}
-		if claimsUnsummarized(events, k, inWindow) {
-			continue
-		}
+		folds = append(folds, k)
+	}
+	folds = dropUnsummarizedClaims(events, folds, inWindow)
+
+	seeds := make([]*session.Event, 0, len(folds))
+	for _, k := range folds {
+		rec := events[k.src]
 		seeds = append(seeds, &session.Event{
 			// Labeled as the previous summary rather than left anonymous.
 			// Without it the seed is indistinguishable from an ordinary model
@@ -530,8 +538,28 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 	return seeds
 }
 
-// claimsUnsummarized reports whether folding k would let the new record cover
-// an event that nothing has summarized.
+// dropUnsummarizedClaims returns the records in folds that can be folded
+// without the new record covering an event nothing has summarized.
+//
+// Dropping one record can strand an event another relied on it to represent,
+// so it repeats until nothing more is dropped.
+func dropUnsummarizedClaims(events []*session.Event, folds []keptRange, inWindow map[*session.Event]struct{}) []keptRange {
+	for {
+		kept := folds[:0:0]
+		for i, k := range folds {
+			if !claimsUnsummarized(events, i, folds, inWindow) {
+				kept = append(kept, k)
+			}
+		}
+		if len(kept) == len(folds) {
+			return kept
+		}
+		folds = kept
+	}
+}
+
+// claimsUnsummarized reports whether folding folds[self] would let the new
+// record cover an event that nothing has summarized.
 //
 // newSummaryEvent reads a seed's range by time: whatever falls inside it and is
 // not a hole counts as represented, and is not named as a hole of the new
@@ -539,14 +567,36 @@ func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.E
 // events before it in the stream. An event stored after the record but stamped
 // inside its range, which the repair pass exists to name and can miss, is raw
 // in the prompt today. Folding the record would cover it with a summary that
-// never described it, so such a record is left unfolded unless the window
-// summarizes the event itself.
-func claimsUnsummarized(events []*session.Event, k keptRange, inWindow map[*session.Event]struct{}) bool {
-	for _, ev := range events[k.index+1:] {
-		if ev == nil || hasCompaction(ev) || !inRange(ev, k.rng) {
+// never described it, so such a record is left unfolded unless something else
+// the new record is built from describes the event: the window itself, or
+// another record being folded that covers it.
+//
+// The scan starts at the correction group's earliest position, not at the
+// surviving record's: an event landing between the original record and its
+// correction that the correction does not name is raw today too.
+//
+// An event in another isolation scope is never in the same prompt as the
+// record, since prompt assembly filters on exact isolation scope before it
+// applies any record, so covering it loses nothing.
+func claimsUnsummarized(events []*session.Event, self int, folds []keptRange, inWindow map[*session.Event]struct{}) bool {
+	k := folds[self]
+	scope := events[k.src].IsolationScope
+	for i := k.index + 1; i < len(events); i++ {
+		ev := events[i]
+		if ev == nil || hasCompaction(ev) || ev.IsolationScope != scope || !inRange(ev, k.rng) {
 			continue
 		}
-		if _, ok := inWindow[ev]; !ok {
+		if _, ok := inWindow[ev]; ok {
+			continue
+		}
+		represented := false
+		for j, other := range folds {
+			if j != self && coveredBy(i, ev, other) {
+				represented = true
+				break
+			}
+		}
+		if !represented {
 			return true
 		}
 	}
