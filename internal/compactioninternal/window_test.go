@@ -1957,9 +1957,10 @@ func TestSlidingWindowKeepsEachExchangeWhole(t *testing.T) {
 		{
 			// cO is carried to r1 alone. r2 closes c1's group without it, so
 			// the surplus rX is not linked to cO and is summarized while cO
-			// stays raw: a known split, reachable only with a summary written
-			// elsewhere, since otherwise the links through r1 keep c1, c2, r2
-			// and rX raw too.
+			// stays raw: a known split, reached here with a summary the
+			// runner did not write this way (e.g. a foreign or repaired
+			// summary); with only the runner's own summaries the links
+			// through r1 keep c1, c2, r2 and rX raw too.
 			name: "surplus response after a two-call group that carried a tied call",
 			events: []*session.Event{
 				textEvent("q0", "inv0", 1, "q0"),

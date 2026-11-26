@@ -170,6 +170,8 @@ type Config struct {
 	// At the end of an invocation the runner repeats compaction while each
 	// pass stores a summary that covers something new, up to a small fixed
 	// number of passes, so a backlog drains several windows per invocation.
+	// It skips these passes when tail retention already compacted in that
+	// invocation.
 	//
 	// Events of one invocation that share a timestamp, at microsecond
 	// precision, across scopes cannot be covered by a scoped summary, and
@@ -177,7 +179,9 @@ type Config struct {
 	// scopes, so they stay in the prompt uncompacted. Compaction also keeps a
 	// tool exchange together where it can: it links each function response to
 	// the calls of its ID that are open, or were carried into its group, when
-	// the response arrives. When an event not yet compacted has to stay raw,
+	// the response arrives. A response that arrives with no call of its ID
+	// open is linked to the ID's last answered calls and to its long-running
+	// calls still waiting. When an event not yet compacted has to stay raw,
 	// the linked events not yet compacted stay raw with it, along with the
 	// events of the same invocation sharing their timestamps, and so on in
 	// turn.
@@ -186,14 +190,18 @@ type Config struct {
 	// still be summarized while the rest stays raw. Known cases, which are
 	// examples rather than a complete list: a function call with no ID, a call
 	// whose response arrives after its ID was reused, and a long-running
-	// call's final result after some reuses of its ID. The links can also
-	// reach too far, which keeps more raw: parallel branches that reuse a call
-	// ID while it is open keep their exchanges raw, and an unanswered call
-	// that has to stay raw keeps raw the later exchanges of its ID in the same
-	// invocation and the first exchange of the next invocation to reuse the
-	// ID. One case loses an event: a later response to a call that is already
-	// compacted and not long-running, sharing its timestamp with another
-	// scope's event, stays raw with no call, and prompt assembly drops it.
+	// call's final result after some reuses of its ID. When such a split
+	// leaves a function call raw that has an ID, is not long-running and has
+	// no response left in the prompt, prompt assembly drops the call, so it
+	// is in neither the prompt nor a summary. A later response to a call that
+	// is already compacted and not long-running, sharing its timestamp with
+	// another scope's event, also stays raw with no call and is dropped.
+	//
+	// The links can also reach too far, which keeps more raw. For example,
+	// parallel branches that reuse a call ID while it is open keep their
+	// exchanges raw, and an unanswered call that has to stay raw keeps raw the
+	// later exchanges of its ID in the same invocation and the first exchange
+	// of the next invocation to reuse the ID.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

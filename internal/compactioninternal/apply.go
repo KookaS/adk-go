@@ -42,7 +42,8 @@ import (
 //
 // Finally, long-running function calls that a summary swallowed but whose
 // responses arrived later are restored, so call and response stay paired.
-// Other calls are not restored.
+// A call comes back only this way, as part of a restored long-running call's
+// event, which brings its sibling calls with it.
 //
 // events is not modified, and is returned unchanged when it holds no
 // compactions.

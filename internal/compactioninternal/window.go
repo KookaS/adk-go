@@ -484,7 +484,9 @@ func UncoveredEvents(sess session.Session) int {
 // No event records which call a response answers, so the links approximate
 // it from the call ID alone, in any scope: a response is linked to the calls
 // of its ID that are open when it arrives, or that were carried into its
-// group. The comments in the body give the grouping. A linked exchange with
+// group; a response arriving with none open is linked to the last closed
+// group and to the waiting long-running calls. The comments in the body give
+// the grouping. A linked exchange with
 // a stuck member stays raw whole, but only as far as the links reach, so the
 // approximation can still leave part of an exchange raw while the rest is
 // summarized. Known cases include a call with no ID, which is linked to
@@ -494,9 +496,9 @@ func UncoveredEvents(sess session.Session) int {
 // response, takes the call out of the result's links. These are examples,
 // not a complete list.
 //
-// Linking too much keeps more raw than needed. Parallel branches reusing an
-// open ID are linked across scopes, so their exchanges stay raw even when
-// nothing is tied. One unanswered tied call keeps every later exchange of its
+// Linking too much keeps more raw than needed. For example, parallel
+// branches reusing an open ID are linked across scopes, so their exchanges
+// stay raw even when nothing is tied, and one unanswered tied call keeps every later exchange of its
 // ID in the same invocation raw with it, and the first exchange of the
 // invocation that next reuses the ID, whose first response the call is
 // carried to.
@@ -514,11 +516,12 @@ func UncoveredEvents(sess session.Session) int {
 // These events are kept out of every window and stay raw. Keeping a tied call
 // out while its response was summarized left the call raw with its answer
 // gone, and prompt assembly then drops an unanswered call, so the pair
-// vanished from the prompt; the partner is kept out with it. One loss
-// remains: a later response to a call that is already summarized and not
-// long-running, tied with another scope's event, stays raw with no call, and
-// prompt assembly drops it, so it is in neither the prompt nor a summary.
-// Adding the branch to a hole reference would let tied events be covered,
+// vanished from the prompt; the partner is kept out with it. A split the
+// links leave behind can still lose an event the same way: prompt assembly
+// drops a raw call that has an ID, is not long-running and has no raw
+// response, so it is in neither the prompt nor a summary. A later response
+// to an already summarized call that is not long-running, tied with another
+// scope's event, also stays raw with no call and is dropped. Adding the branch to a hole reference would let tied events be covered,
 // and needs a change to session.EventRef.
 func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.Event]bool {
 	type instant struct {
