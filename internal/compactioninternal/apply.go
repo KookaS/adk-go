@@ -157,8 +157,8 @@ func survivingRecords(events []*session.Event) []keptRange {
 // recs[k] is events[at[k]]. Tail-retention selection fills it with the records
 // visible to the turn by branch and isolation scope (TurnScope.visible, which
 // documents where that differs from the prompt for the default contents path);
-// survivingRecords fills it with every record in the events it is given (the
-// turn's filtered prompt events when called from Apply), and newCoverIndex with
+// survivingRecords fills it with every record in the events it is given (in
+// prompt assembly, the turn's filtered events), and newCoverIndex with
 // every record in the session.
 type recordSet struct {
 	at   []int

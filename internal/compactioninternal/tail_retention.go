@@ -615,9 +615,10 @@ func dropUnsummarizedClaims(events []*session.Event, folds []keptRange, inWindow
 // compacted.
 //
 // An event on any other branch of the same isolation scope is scanned, sibling
-// and descendant branches included, whose events the folding turn cannot see.
-// A Branch "" turn sees every branch and applies the new record, so covering a
-// sibling's straggler would drop it from that turn's prompt unsummarized.
+// and descendant branches included, whether or not the folding turn can see
+// them. A Branch "" turn sees every branch and applies the new record, so
+// covering a sibling's straggler would drop it from that turn's prompt
+// unsummarized.
 func claimsUnsummarized(events []*session.Event, self int, folds []keptRange, inWindow map[*session.Event]struct{}) bool {
 	k := folds[self]
 	scope := events[k.src].IsolationScope
