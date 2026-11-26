@@ -839,6 +839,8 @@ func TestCompactionOverlapWidensTheStoredRange(t *testing.T) {
 
 	// secondRangeStartsBeforeFirstEnds runs three turns at interval 1 and
 	// reports whether the second stored range reaches back into the first.
+	// Rolling up is off: a rolled-up summary spans the one before it whatever
+	// the overlap, which is not what this measures.
 	secondRangeStartsBeforeFirstEnds := func(t *testing.T, overlap int) bool {
 		t.Helper()
 
@@ -846,6 +848,7 @@ func TestCompactionOverlapWidensTheStoredRange(t *testing.T) {
 		r, svc := newCompactionRunner(t, &scriptedModel{replyFmt: "answer %d"}, &compaction.Config{
 			CompactionInterval: 1,
 			OverlapSize:        overlap,
+			MaxSummaryTokens:   -1,
 			Summarizer:         &recordingSummarizer{summary: "SUMMARY"},
 		})
 		for i := range 3 {
@@ -1242,8 +1245,12 @@ func TestTailRetentionFoldsTheSlidingWindowChain(t *testing.T) {
 	const threshold = 1500 // 6,000 characters at windowModel's 4 characters per token
 	m := &windowModel{replyLen: 100}
 	s := &shapedSummarizer{size: 300}
+	// Rolling up is off: this measures tail retention's fold of the chain the
+	// sliding window leaves, and it tells a fold apart by a summary in the
+	// summarizer's window, which the default roll-up would also produce.
 	r, _ := newCompactionRunner(t, m, &compaction.Config{
 		CompactionInterval: 2,
+		MaxSummaryTokens:   -1,
 		TokenThreshold:     threshold,
 		EventRetentionSize: 1,
 		Summarizer:         s,

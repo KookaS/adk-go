@@ -21,10 +21,11 @@
 //
 //   - Sliding window fires after every CompactionInterval completed turns. It
 //     replaces each group of turns with one summary, a constant-factor
-//     reduction. By default summaries are never re-summarized, so the prompt
-//     still grows with the length of the conversation until it no longer fits
-//     the model's context window. Setting MaxSummaryTokens rolls a branch's
-//     summaries up into one once they pass that budget, which bounds them.
+//     reduction on its own, and by default each window also rolls the previous
+//     summary into the new one, so a branch's history stays one rolling
+//     summary. MaxSummaryTokens lets summaries accumulate up to that budget
+//     first; a negative value never rolls them up, and the prompt then grows
+//     until it no longer fits the model's context window.
 //   - Tail retention fires mid-turn once a prompt reaches TokenThreshold, and
 //     keeps one rolling summary plus the most recent events. It puts a
 //     ceiling on prompt size, and also catches a single long turn.
@@ -98,18 +99,16 @@ func main() {
 		// agent's own model.
 		Compaction: &compaction.Config{
 			// Sliding window: after every 2 completed turns, summarize the
-			// turns since the last compaction, carrying 1 earlier turn forward
-			// so consecutive summaries overlap and context is not lost at the
+			// turns since the last compaction together with the previous
+			// summary, re-reading 1 earlier turn so context is not lost at the
 			// seam. Runs once a turn has finished.
 			CompactionInterval: 2,
 			OverlapSize:        1,
 
-			// Without a budget the summaries pile up, one per two turns, for
-			// the life of the session, and a long enough session stops fitting
-			// the model's context window. Uncomment this to put a ceiling on
-			// them: once they hold more than about 2,000 tokens, the next
-			// compaction rolls them up into one summary along with the new
-			// turns, at the cost of recompressing what they said. The default
+			// Left at zero, each compaction rolls the previous summary into the
+			// new one. Uncomment this to let summaries accumulate until they
+			// hold more than about 2,000 tokens before they are rolled up,
+			// which recompresses what they said less often. The default
 			// summarizer receives the summaries it rolls up whole, about 8,000
 			// characters at this budget, well within its 200,000-character
 			// transcript limit; the MaxSummaryTokens doc says what a larger
@@ -126,8 +125,8 @@ func main() {
 			// To try it, delete the two sliding-window settings above and
 			// uncomment these. It runs *during* a turn, so it also catches a
 			// single long tool-calling turn that inflates the prompt on its
-			// own, and it is the trigger that bounds prompt size rather than
-			// just reducing it. Running both is fine at a larger interval.
+			// own, and it bounds the whole prompt rather than each branch's
+			// summaries. Running both is fine at a larger interval.
 			//
 			//	TokenThreshold:     32_000,
 			//	EventRetentionSize: 10,

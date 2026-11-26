@@ -254,11 +254,14 @@ type ServerConfig struct {
 	// runners created here drive, replacing older events with summaries. Nil,
 	// the default, disables compaction.
 	//
-	// The sliding window reduces prompt size by a constant factor rather than
-	// bounding it. Only tail retention bounds growth, and it only fires when
-	// more events accumulate between sliding-window compactions than
-	// EventRetentionSize holds back, so a short interval with a large retention
-	// size leaves it idle. See [compaction.Config].
+	// By default the sliding window rolls its earlier summaries into each new
+	// one, which keeps one rolling summary per branch and isolation scope. A
+	// negative MaxSummaryTokens turns that off, and the prompt then grows with
+	// the conversation. Tail retention also bounds the prompt and catches a
+	// single long turn, but it only fires when more events accumulate between
+	// sliding-window compactions than EventRetentionSize holds back, so a short
+	// interval with a large retention size leaves it idle. See
+	// [compaction.Config].
 	//
 	// This setting is server-wide. One server can serve many applications
 	// through its agent loader, and they all get this config or none of them

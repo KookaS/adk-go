@@ -179,9 +179,10 @@ func TestSlidingWindowSucceedingCompactions(t *testing.T) {
 	t.Parallel()
 
 	// Walk two consecutive compactions to confirm the overlap pulls exactly one
-	// prior invocation into the second window.
+	// prior invocation into the second window. Rolling up is off, so the
+	// window holds only what selection chose.
 	summarizer := &fakeSummarizer{summary: "sum"}
-	cfg := &compaction.Config{CompactionInterval: 2, OverlapSize: 1, Summarizer: summarizer}
+	cfg := &compaction.Config{CompactionInterval: 2, OverlapSize: 1, MaxSummaryTokens: -1, Summarizer: summarizer}
 
 	events := []*session.Event{
 		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),

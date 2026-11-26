@@ -108,7 +108,10 @@ func TestSWEdgeOverlapRepeatsTurns(t *testing.T) {
 
 	m := &windowModel{replyLen: 50}
 	s := &shapedSummarizer{size: 100}
-	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 2, OverlapSize: 1, Summarizer: s})
+	// Rolling up is off: by default the second summary rolls up the first, so
+	// only one reaches the prompt, and the doubled cost this probe pins
+	// applies only while summaries accumulate.
+	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 2, OverlapSize: 1, MaxSummaryTokens: -1, Summarizer: s})
 
 	for i := 1; i <= 5; i++ {
 		if err := swTurn(t, r, "s", userText(i, 50, 0)); err != nil {
