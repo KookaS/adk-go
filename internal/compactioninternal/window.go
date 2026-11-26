@@ -488,21 +488,45 @@ func trimToOneScope(window []*session.Event) []*session.Event {
 }
 
 // ownScopeCover answers whether an event is covered among the records its own
-// branch and isolation scope can see, which are the records the prompt showing
-// it applies.
+// branch and isolation scope can see, which are the records the prompt of the
+// event's own branch applies.
 //
 // Read across the session instead, a sibling branch's record with the same
 // range as the event's own could displace it as a correction, and its holes
 // would leave the event uncovered, and the window offered it again although its
 // prompt already shows it summarized. A child branch's record would cover an
 // event its parent's prompt shows raw, and the parent never compacted it.
+//
+// An ancestor's prompt can disagree. The root ("") prompt shows every branch's
+// events and applies every branch's records, so when sibling branches hold
+// records with identical ranges, one displaces the other there as a correction
+// and the root prompt can show an event raw that selection treats as covered by
+// its own branch's record. Selection sides with the event's own branch: the
+// alternative re-summarized the event, and the duplicate then showed up in the
+// own branch's prompt. Nothing is lost either way, since the event is shown
+// raw or summarized in every prompt.
 type ownScopeCover struct {
-	events []*session.Event
-	byKey  map[TurnScope]coverIndex
+	// byIsolation holds the session's records grouped by isolation scope, in
+	// stream order, collected in one pass so that building a scope's index
+	// costs that isolation scope's records rather than the whole session.
+	// Task delegation gives every dispatch its own isolation scope, and
+	// rescanning the session once per scope made selection quadratic in
+	// session length.
+	byIsolation map[string]recordSet
+	byKey       map[TurnScope]coverIndex
 }
 
 func newOwnScopeCover(events []*session.Event) *ownScopeCover {
-	return &ownScopeCover{events: events, byKey: make(map[TurnScope]coverIndex)}
+	byIsolation := make(map[string]recordSet)
+	for j, ev := range events {
+		if hasCompaction(ev) {
+			set := byIsolation[ev.IsolationScope]
+			set.at = append(set.at, j)
+			set.recs = append(set.recs, ev)
+			byIsolation[ev.IsolationScope] = set
+		}
+	}
+	return &ownScopeCover{byIsolation: byIsolation, byKey: make(map[TurnScope]coverIndex)}
 }
 
 // coversAfter is coverIndex.coversAfter among the records ev's scope can see.
@@ -510,7 +534,15 @@ func (c *ownScopeCover) coversAfter(i int, ev *session.Event) bool {
 	scope := TurnScope{Branch: ev.Branch, IsolationScope: ev.IsolationScope}
 	idx, ok := c.byKey[scope]
 	if !ok {
-		idx = newCoverIndexIn(recordsIn(c.events, scope.visible))
+		var set recordSet
+		group := c.byIsolation[scope.IsolationScope]
+		for k, rec := range group.recs {
+			if scope.visible(rec) {
+				set.at = append(set.at, group.at[k])
+				set.recs = append(set.recs, rec)
+			}
+		}
+		idx = newCoverIndexIn(set)
 		c.byKey[scope] = idx
 	}
 	return idx.coversAfter(i, ev)
