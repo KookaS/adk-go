@@ -16,6 +16,7 @@ package compactioninternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/transcriptfit"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -75,9 +77,13 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 	if len(window) == 0 {
 		return nil, noop, nil
 	}
-	window = withFoldedChain(events, window, cfg.MaxSummaryTokens)
+	// A refused roll-up falls back to the window alone; see summarizeTraced.
+	var alone []*session.Event
+	if folded := withFoldedChain(events, window, cfg.MaxSummaryTokens); !slices.Equal(folded, window) {
+		window, alone = folded, window
+	}
 
-	summary, finish, err := summarizeTraced(ctx, cfg, sess, invocationID, telemetry.CompactionTriggerSlidingWindow, window)
+	summary, finish, err := summarizeTraced(ctx, cfg, sess, invocationID, telemetry.CompactionTriggerSlidingWindow, window, alone)
 	if err != nil {
 		return nil, noop, fmt.Errorf("sliding-window summarization failed: %w", err)
 	}
@@ -103,7 +109,18 @@ type Finish func(err error, discardReason string)
 // actually happened to the summary rather than what the summarizer returned.
 // Its presence in a trace still means compaction really ran: a trigger that was
 // evaluated and declined produces a decline span instead.
-func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.Session, invocationID, trigger string, window []*session.Event) (*session.Event, Finish, error) {
+//
+// alone, when non-nil, is the window as selected, before the roll-up. A
+// rolled-up summary is rendered whole, so summaries that leave the new turns no
+// room under LLMSummarizer's transcript limit get the roll-up refused, the next
+// window is seeded with the same summaries, and it is refused again: the
+// sliding window would stop for good while raw events pile up. So when the
+// summarizer refuses window with an error wrapping [transcriptfit.ErrTooLarge],
+// alone is summarized instead, once, and the span records the skip. Deciding at
+// the refusal rather than by asking first covers a Summarizer that wraps an
+// LLMSummarizer, and the retry hands the summarizer the same snapshot it
+// summarizes.
+func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.Session, invocationID, trigger string, window, alone []*session.Event) (*session.Event, Finish, error) {
 	sessionID := ""
 	if sess != nil {
 		sessionID = sess.ID()
@@ -165,11 +182,17 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 		}
 	}()
 
-	// Usage is read off the result before anything branches on the error,
-	// because a failure reports spend too: the built-in summarizer returns it
-	// alongside the error it raises for a MAX_TOKENS or safety stop, having
-	// already paid for a full-transcript prompt.
+	// Usage is read off the result even when there is an error, because a
+	// failure reports spend too: the built-in summarizer returns it alongside
+	// the error it raises for a MAX_TOKENS or safety stop, having already paid
+	// for a full-transcript prompt. A refused roll-up reports the retry's usage
+	// only; LLMSummarizer refuses before calling its model, so it spent none.
 	res, err := cfg.Summarizer.SummarizeEvents(ctx, snapshotForSummarizer(window))
+	if err != nil && alone != nil && errors.Is(err, transcriptfit.ErrTooLarge) {
+		telemetry.TraceCompactionRollUpSkipped(span, len(alone), err)
+		window = alone
+		res, err = cfg.Summarizer.SummarizeEvents(ctx, snapshotForSummarizer(window))
+	}
 	content := res.Content
 	usage = res.Usage
 

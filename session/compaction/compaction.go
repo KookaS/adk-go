@@ -38,11 +38,12 @@
 // summaries of one branch and isolation scope hold more than that many
 // tokens, the next window in that scope rolls them up together with its new
 // invocations, at no extra summarizer call. Each scope's summaries then stay
-// under about MaxSummaryTokens plus one summary, and pay the recall cost
-// described below each time they roll up. This is a bound per scope rather
-// than a ceiling on the prompt: a prompt that sees several scopes, such as a
-// root agent's, carries each scope's summaries, and raw events left between
-// summaries are not counted.
+// under about MaxSummaryTokens plus one summary, except while the summarizer
+// refuses the roll-up as too large (see Config.MaxSummaryTokens), and pay
+// the recall cost described below each time they roll up. This is a bound
+// per scope rather than a ceiling on the prompt: a prompt that sees several
+// scopes, such as a root agent's, carries each scope's summaries, and raw
+// events left between summaries are not counted.
 //
 // # What bounding costs
 //
@@ -241,14 +242,26 @@ type Config struct {
 	// [LLMSummarizer], which the runner supplies when Summarizer is nil,
 	// renders a rolled-up summary whole: MaxToolContentChars does not cut it,
 	// and a transcript over MaxTranscriptChars is shrunk by cutting the other
-	// parts, never the summary. A roll-up's transcript therefore carries
-	// every summary it rolls up in full, roughly 4×MaxSummaryTokens
-	// characters, plus one window's new turns, and
-	// LLMSummarizerConfig.MaxTranscriptChars (200,000 characters by default)
-	// must comfortably exceed that. A roll-up that leaves the new turns no
-	// room is refused, and since the next window is seeded with the same
-	// summaries it is refused again, so the sliding window stops compacting
-	// until MaxTranscriptChars is raised.
+	// parts, never the summary. A roll-up's transcript therefore carries every
+	// summary it rolls up in full, roughly 4×MaxSummaryTokens characters, plus
+	// one window's new turns, and LLMSummarizerConfig.MaxTranscriptChars
+	// (200,000 characters by default) must comfortably exceed that. When the
+	// summaries leave the new turns no room under it, LLMSummarizer refuses the
+	// roll-up before calling its model, and the sliding window summarizes the
+	// window again, once, without rolling the summaries up. They stay in the
+	// prompt: the new summary replaces one only when the window re-reads that
+	// summary's whole range, which takes an OverlapSize of at least the
+	// invocations it covers, and one the window re-reads only in part stays
+	// beside it. The next window adds one more summary, so the bound is not
+	// kept until MaxTranscriptChars is raised, and the compact_events span
+	// records each skipped roll-up. The fallback applies to that refusal only,
+	// reaching the sliding window from an LLMSummarizer, from a type that
+	// embeds one, or from a Summarizer that returns it as is or wrapped with
+	// %w. Any other failure fails the compaction. A Summarizer that refuses
+	// large transcripts by its own rule, or that replaces LLMSummarizer's
+	// refusal with an error not wrapping it, is refused again on the next
+	// window, which is seeded with the same summaries, so the sliding window
+	// stops compacting until the limit is raised.
 	MaxSummaryTokens int
 
 	// TokenThreshold is the prompt token count at which intra-invocation

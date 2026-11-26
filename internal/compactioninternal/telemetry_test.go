@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -165,6 +167,48 @@ func TestCompactionSpanRecordsFailure(t *testing.T) {
 		if _, ok := a[key]; ok {
 			t.Errorf("%s is present on a failed compaction span, want it omitted", key)
 		}
+	}
+}
+
+// TestCompactionSpanRecordsASkippedRollUp: when the summarizer refuses a
+// roll-up and the window is summarized alone, the summaries stay in the prompt
+// and MaxSummaryTokens stops bounding them. The span records it, with the
+// refusal that names the remedy, and counts the events actually summarized.
+func TestCompactionSpanRecordsASkippedRollUp(t *testing.T) {
+	exp := spanRecorder(t)
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+		compactionEvent("s1", 3, 1, 2, strings.Repeat("a", 1500)),
+		textEvent("c", "inv2", 4, "q2"), modelTextEvent("d", "inv2", 5, "a2"),
+	}
+	m := &fakeModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("merged", genai.RoleModel)}}}
+	s, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: m, MaxTranscriptChars: 1000})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+	cfg := &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: 1, Summarizer: s}
+	got, err := slidingWindowStored(context.Background(), cfg, &staticSession{events: events})
+	if err != nil || got == nil {
+		t.Fatalf("slidingWindowStored() = %v, %v; want a summary of the window alone", got, err)
+	}
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	if spans[0].Status.Code == codes.Error {
+		t.Errorf("span status = error, want unset: %v", spans[0].Status)
+	}
+	a := attrs(spans[0].Attributes)
+	if got := a["gen_ai.compaction.roll_up_skipped"].AsString(); !strings.Contains(got, "raise MaxTranscriptChars") {
+		t.Errorf("roll_up_skipped = %q, want the refusal naming its remedy", got)
+	}
+	if got := a["gen_ai.compaction.event_count"].AsInt64(); got != 2 {
+		t.Errorf("event_count = %d, want 2, the window summarized without the roll-up", got)
+	}
+	if a["gen_ai.compaction.result_event_id"].AsString() != got.ID {
+		t.Errorf("result_event_id = %q, want %q", a["gen_ai.compaction.result_event_id"].AsString(), got.ID)
 	}
 }
 

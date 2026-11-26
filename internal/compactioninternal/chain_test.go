@@ -15,6 +15,9 @@
 package compactioninternal
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/transcriptfit"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -135,6 +139,225 @@ func TestRollUpThroughLLMSummarizerKeepsTheWholeSeed(t *testing.T) {
 	}
 	if got := sentText(m); !strings.Contains(got, fact) {
 		t.Errorf("summarizer request (%d chars) lacks the end of the rolled-up summary", len(got))
+	}
+}
+
+// TestRollUpLLMSummarizerWouldRefuseIsSkipped: a summary the default
+// LLMSummarizer renders whole leaves the window no room under
+// MaxTranscriptChars. Rolling it up was refused, and every later window was
+// seeded with the same summary and refused again, so the sliding window
+// stopped for good while raw events piled up. The window is summarized alone
+// instead, and the summary stays in the prompt beside the new record. That
+// holds for an LLMSummarizer behind a decorator or embedded in another type,
+// as long as its refusal reaches SlidingWindow through errors.Is.
+func TestRollUpLLMSummarizerWouldRefuseIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	const fact = "TAIL_FACT"
+	tests := []struct {
+		name string
+		// seed is the text of the summary a roll-up would carry.
+		seed string
+		// turn is the text of each new turn in the window.
+		turn string
+		wrap func(*compaction.LLMSummarizer) compaction.Summarizer
+		// wantRefused marks a Summarizer that hides the refusal, so nothing
+		// tells SlidingWindow to retry.
+		wantRefused bool
+	}{
+		{
+			name: "bare",
+			seed: strings.Repeat("a", 1500) + fact,
+			turn: "q",
+			wrap: func(s *compaction.LLMSummarizer) compaction.Summarizer { return s },
+		},
+		{
+			name: "embedded",
+			seed: strings.Repeat("a", 1500) + fact,
+			turn: "q",
+			wrap: func(s *compaction.LLMSummarizer) compaction.Summarizer { return embeddedSummarizer{s} },
+		},
+		{
+			name: "decorator forwarding the error",
+			seed: strings.Repeat("a", 1500) + fact,
+			turn: "q",
+			wrap: func(s *compaction.LLMSummarizer) compaction.Summarizer { return decoratedSummarizer{s, false} },
+		},
+		{
+			name: "decorator wrapping the error",
+			seed: strings.Repeat("a", 1500) + fact,
+			turn: "q",
+			wrap: func(s *compaction.LLMSummarizer) compaction.Summarizer { return decoratedSummarizer{s, true} },
+		},
+		{
+			// Under the limit alone, the summary leaves the other parts too
+			// little room each for even their author label, so the shrink pass
+			// cannot rescue the roll-up.
+			name: "summary fits alone but not beside the shrunk turns",
+			seed: strings.Repeat("a", 975) + fact,
+			turn: strings.Repeat("t", 300),
+			wrap: func(s *compaction.LLMSummarizer) compaction.Summarizer { return s },
+		},
+		{
+			name:        "decorator hiding the refusal",
+			seed:        strings.Repeat("a", 1500) + fact,
+			turn:        "q",
+			wrap:        func(s *compaction.LLMSummarizer) compaction.Summarizer { return opaqueSummarizer{s} },
+			wantRefused: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{
+				textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+				compactionEvent("s1", 3, 1, 2, tc.seed),
+				textEvent("c", "inv2", 4, tc.turn), modelTextEvent("d", "inv2", 5, tc.turn),
+			}
+			m := &fakeModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("merged", genai.RoleModel)}}}
+			s, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: m, MaxTranscriptChars: 1000})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+			cfg := &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: 1, Summarizer: tc.wrap(s)}
+			merged, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: events})
+			if tc.wantRefused {
+				if err == nil || merged != nil {
+					t.Fatalf("SlidingWindow() = %v, %v; want the roll-up refused", merged, err)
+				}
+				return
+			}
+			if err != nil || merged == nil {
+				t.Fatalf("SlidingWindow() = %v, %v; want a summary of the window alone", merged, err)
+			}
+			if got := sentText(m); strings.Contains(got, fact) || !strings.Contains(got, tc.turn) {
+				t.Errorf("summarizer request (%d chars) holds the summary or lacks the new turns, want the window alone", len(got))
+			}
+			merged.ID = "m"
+			if diff := cmp.Diff([]string{"s1", "m"}, ids(Apply(append(events, merged)))); diff != "" {
+				t.Errorf("prompt events mismatch, want s1 kept beside the new record (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// embeddedSummarizer embeds an LLMSummarizer, inheriting its SummarizeEvents.
+type embeddedSummarizer struct{ *compaction.LLMSummarizer }
+
+// decoratedSummarizer forwards to an inner Summarizer the way a metrics or
+// logging decorator does, returning its error as is or wrapped with %w.
+type decoratedSummarizer struct {
+	inner compaction.Summarizer
+	wrap  bool
+}
+
+func (d decoratedSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	res, err := d.inner.SummarizeEvents(ctx, events)
+	if err != nil && d.wrap {
+		err = fmt.Errorf("decorated: %w", err)
+	}
+	return res, err
+}
+
+// opaqueSummarizer forwards to an inner Summarizer but replaces its error with
+// one that wraps nothing.
+type opaqueSummarizer struct{ inner compaction.Summarizer }
+
+func (o opaqueSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	res, err := o.inner.SummarizeEvents(ctx, events)
+	if err != nil {
+		err = errors.New(err.Error())
+	}
+	return res, err
+}
+
+// TestRefusedRollUpRetriesOnceWithTheWindowAlone pins what triggers the retry
+// and that it is bounded: only a refusal that wraps transcriptfit.ErrTooLarge,
+// only for a window that rolled summaries up, and only once.
+func TestRefusedRollUpRetriesOnceWithTheWindowAlone(t *testing.T) {
+	t.Parallel()
+
+	tooLarge := fmt.Errorf("%w: test refusal", transcriptfit.ErrTooLarge)
+	tests := []struct {
+		name        string
+		budget      int
+		err         error
+		wantWindows [][]string
+	}{
+		{
+			name:        "refused roll-up and refused window alone",
+			budget:      1,
+			err:         tooLarge,
+			wantWindows: [][]string{{"s1", "s2", "e", "f"}, {"e", "f"}},
+		},
+		{
+			name:        "refused window that rolled nothing up",
+			budget:      0,
+			err:         tooLarge,
+			wantWindows: [][]string{{"e", "f"}},
+		},
+		{
+			name:        "roll-up failing for another reason",
+			budget:      1,
+			err:         errors.New("boom"),
+			wantWindows: [][]string{{"s1", "s2", "e", "f"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &fakeSummarizer{err: tc.err}
+			cfg := &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: tc.budget, Summarizer: s}
+			got, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: chainSession()})
+			if !errors.Is(err, tc.err) || got != nil {
+				t.Errorf("SlidingWindow() = %v, %v; want nil, %v", got, err, tc.err)
+			}
+			if diff := cmp.Diff(tc.wantWindows, s.windows); diff != "" {
+				t.Errorf("windows handed to the summarizer mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestRefusedRollUpWithOverlap: after a refused roll-up, the window summarized
+// alone replaces the summary only when its overlap re-reads that summary's
+// whole range.
+func TestRefusedRollUpWithOverlap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		overlap int
+		want    []string
+	}{
+		{name: "overlap re-reads part of the range", overlap: 1, want: []string{"s1", "m"}},
+		{name: "overlap re-reads the whole range", overlap: 2, want: []string{"m"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{
+				textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+				textEvent("c", "inv2", 3, "q2"), modelTextEvent("d", "inv2", 4, "a2"),
+				compactionEvent("s1", 5, 1, 4, strings.Repeat("a", 1500)),
+				textEvent("e", "inv3", 6, "q3"), modelTextEvent("f", "inv3", 7, "a3"),
+				textEvent("g", "inv4", 8, "q4"), modelTextEvent("h", "inv4", 9, "a4"),
+			}
+			m := &fakeModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("merged", genai.RoleModel)}}}
+			s, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: m, MaxTranscriptChars: 1000})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+			cfg := &compaction.Config{CompactionInterval: 2, OverlapSize: tc.overlap, MaxSummaryTokens: 1, Summarizer: s}
+			merged, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: events})
+			if err != nil || merged == nil {
+				t.Fatalf("SlidingWindow() = %v, %v; want a summary of the window alone", merged, err)
+			}
+			merged.ID = "m"
+			if diff := cmp.Diff(tc.want, ids(Apply(append(events, merged)))); diff != "" {
+				t.Errorf("prompt events mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
