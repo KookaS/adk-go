@@ -738,11 +738,14 @@ func (s *LLMSummarizer) GetGoogleLLMVariant() genai.Backend {
 // perPartOverhead is the room a rendered line needs beyond the value itself.
 //
 // formatEvents writes "author: value" and strings.Join adds a newline, so the
-// longest author in the window bounds the wrapper for every line in it.
+// longest author in the window bounds the wrapper for every line in it. A
+// previous summary is left out: it is never cut and its whole line is charged
+// separately, so counting its author would shrink every other part's room for
+// a wrapper none of them carries.
 func (s *LLMSummarizer) perPartOverhead(events []*session.Event) int {
 	longest := 0
 	for _, ev := range events {
-		if ev != nil && len(ev.Author) > longest {
+		if ev != nil && ev.Actions.Compaction == nil && len(ev.Author) > longest {
 			longest = len(ev.Author)
 		}
 	}
