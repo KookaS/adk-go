@@ -152,15 +152,16 @@ type LLMSummarizerConfig struct {
 	// same stored summary and the window behind it only grows, so compaction
 	// fails each time it triggers, logging the error and continuing with an
 	// uncompacted prompt, until the cap is raised. The stored summary stays in
-	// force meanwhile. With the sliding window enabled as well, its next
-	// record, built from a window that leaves previous summaries out, becomes
-	// the seed instead, and tail retention resumes from that.
+	// force meanwhile. Enabling the sliding window as well is not a way out:
+	// whether a later window still carries the oversized summary depends on
+	// how earlier records are folded, so count on compaction staying refused
+	// until MaxTranscriptChars is raised.
 	//
 	// That is a trade-off. Cutting the summary to fit would keep compaction
 	// running, but would drop whatever the summary listed last on every pass,
 	// silently and for good. Refusing keeps the summary whole at the cost of
-	// compaction stopping, under tail retention alone, until the cap is raised,
-	// so set the cap well above the summary length the prompt produces.
+	// compaction stopping until the cap is raised, so set the cap well above
+	// the summary length the prompt produces.
 	MaxTranscriptChars int
 
 	// Timeout bounds the summarization call. Zero, the default, means no
