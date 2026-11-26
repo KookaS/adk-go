@@ -100,10 +100,8 @@ func main() {
 		Compaction: &compaction.Config{
 			// Sliding window: after every 2 completed turns, summarize the
 			// turns since the last compaction together with the previous
-			// summary, re-reading 1 earlier turn so context is not lost at the
-			// seam. Runs once a turn has finished.
+			// summary. Runs once a turn has finished.
 			CompactionInterval: 2,
-			OverlapSize:        1,
 
 			// Left at zero, each compaction rolls the previous summary into the
 			// new one. Uncomment this to let summaries accumulate until they
@@ -114,7 +112,12 @@ func main() {
 			// transcript limit; the MaxSummaryTokens doc says what a larger
 			// budget has to fit.
 			//
+			// Summaries that accumulate can overlap: OverlapSize re-reads that
+			// many earlier turns in each window so context is not lost at the
+			// seam. It has no effect while every window rolls up.
+			//
 			//	MaxSummaryTokens: 2_000,
+			//	OverlapSize:      1,
 
 			// Tail retention, commented out on purpose. Arming it alongside
 			// the interval of 2 above would do nothing: the sliding window
@@ -122,7 +125,7 @@ func main() {
 			// looks at, the ones no compaction covers yet, never reach
 			// EventRetentionSize and it never fires.
 			//
-			// To try it, delete the two sliding-window settings above and
+			// To try it, delete the sliding-window setting above and
 			// uncomment these. It runs *during* a turn, so it also catches a
 			// single long tool-calling turn that inflates the prompt on its
 			// own, and it bounds the whole prompt rather than each branch's

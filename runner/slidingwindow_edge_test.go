@@ -42,7 +42,9 @@ func TestSWEdgeStuckAfterOverflow(t *testing.T) {
 
 	m := &windowModel{limit: 3000, replyLen: 50}
 	s := &shapedSummarizer{size: 300}
-	r, svc := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, Summarizer: s})
+	// Rolling up is off: the overflow this probes is the never-rolled-up
+	// chain's, which the default rolls up before it can outgrow the window.
+	r, svc := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: -1, Summarizer: s})
 
 	const turns = 40
 	firstFail, failures := -1, 0
@@ -80,7 +82,9 @@ func TestSWEdgeChainGrowsWithoutBound(t *testing.T) {
 
 	m := &windowModel{replyLen: 100}
 	s := &shapedSummarizer{size: 300}
-	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, Summarizer: s})
+	// Rolling up is off: the growth this probes is the never-rolled-up
+	// chain's, which the default bounds.
+	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: -1, Summarizer: s})
 
 	const turns = 300
 	sizes := map[int]int{}
@@ -253,8 +257,12 @@ func TestSWEdgeTailRetentionLeavesOlderSlidingSummaries(t *testing.T) {
 
 	m := &windowModel{replyLen: 100}
 	s := &shapedSummarizer{size: 300}
+	// Rolling up is off: by default the sliding window rolls its own summaries
+	// up, the prompt stays under the threshold, and tail retention never fires,
+	// so the probe would pass without testing anything.
 	r, _ := newCompactionRunner(t, m, &compaction.Config{
 		CompactionInterval: 2,
+		MaxSummaryTokens:   -1,
 		TokenThreshold:     1500, // 6,000 characters at windowModel's 4 characters per token
 		EventRetentionSize: 1,
 		Summarizer:         s,

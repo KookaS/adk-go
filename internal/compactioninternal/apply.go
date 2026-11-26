@@ -431,7 +431,7 @@ func RangeRacedSince(latest session.Session, known map[string]struct{}, summary 
 		// the snapshot holds client-side IDs and the re-read holds server ones,
 		// nothing matches, and this turn's own events all read as racers. Every
 		// summary was then discarded on that backend after being paid for, and
-		// tail retention, the only strategy that bounds growth, could never
+		// tail retention, which bounds growth, could never
 		// store anything at all. Silently.
 		if _, seen := known[refKey(ev)]; seen {
 			continue

@@ -49,12 +49,12 @@
 // # What bounding costs
 //
 // Bounding the prompt and remembering everything are not both available, and
-// the difference between the two strategies above is exactly that trade. Tail
-// retention recompresses its own summary on every pass, so a value stated early
-// has to survive all of them. So does the sliding window's rolling summary. With
-// a negative MaxSummaryTokens the sliding window never re-summarizes, so its
-// summaries do not decay -- and that is the same property that keeps it from
-// bounding.
+// the difference between rolling summaries up and leaving an unrolled chain is
+// exactly that trade. Tail retention recompresses its own summary on every
+// pass, so a value stated early has to survive all of them. So does the sliding
+// window's rolling summary. With a negative MaxSummaryTokens the sliding window
+// never re-summarizes, so its summaries do not decay -- and that is the same
+// property that keeps it from bounding.
 //
 // The loss, when it happens, is not gradual. Each pass either copies a value
 // forward or generalizes it to its label -- "the deployment region" in place of
@@ -89,9 +89,10 @@
 // when more events have accumulated since the last sliding-window compaction
 // than EventRetentionSize holds back. A short interval keeps that number small,
 // and with a large retention size it never reaches it: tail retention never
-// runs. By default the sliding window's own roll-up still bounds the prompt;
-// with a negative MaxSummaryTokens it grows with the conversation as though
-// tail retention were not configured at all.
+// runs. By default the sliding window's own roll-up still bounds each branch
+// and isolation scope's summaries; with a negative MaxSummaryTokens the prompt
+// grows with the conversation as though tail retention were not configured at
+// all.
 //
 // Measured end to end over 60 turns with a negative MaxSummaryTokens, so that
 // only tail retention bounds the prompt, with a summary of about 500
@@ -119,7 +120,6 @@
 //		SessionService: session.InMemoryService(),
 //		Compaction: &compaction.Config{
 //			CompactionInterval: 3,
-//			OverlapSize:        1,
 //		},
 //	})
 package compaction
@@ -189,12 +189,18 @@ type Config struct {
 	// the next sliding window, creating an overlap between consecutive
 	// summaries for continuity. Only meaningful alongside CompactionInterval.
 	//
-	// By default the previous summary is rolled into the next window, and a
-	// window that rolls up pulls nothing back: the summary that covers the
-	// overlapped invocations is rolled in instead, so they reach the
-	// summarizer once, as that summary, and only the new summary reaches the
-	// prompt. While summaries accumulate instead (MaxSummaryTokens non-zero),
-	// the overlap is repeated, not shared: an invocation pulled back in is
+	// At the default MaxSummaryTokens of zero it normally has no effect,
+	// because every window then rolls up the summaries before it: the summary that covers
+	// the overlapped invocations is rolled in instead of them, so they reach
+	// the summarizer once, as that summary. The same holds whenever a window
+	// rolls up. A summary that cannot be rolled up (see MaxSummaryTokens)
+	// stays in the prompt, and the overlapped invocations it covers are not
+	// summarized again.
+	//
+	// It re-reads earlier invocations only in a window that does not roll up:
+	// with a negative MaxSummaryTokens, with a positive one the summaries are
+	// still under, or when no summary in scope can be rolled up. There the
+	// overlap is repeated, not shared: an invocation pulled back in is
 	// described by both summaries, so the model sees it twice and the prompt
 	// carries roughly OverlapSize invocations of extra text per summary. That
 	// cannot be trimmed away afterwards, because by then the repetition lives
@@ -257,25 +263,26 @@ type Config struct {
 	// renders a rolled-up summary whole: MaxToolContentChars does not cut it,
 	// and a transcript over MaxTranscriptChars is shrunk by cutting the other
 	// parts, never the summary. A roll-up's transcript therefore carries every
-	// summary it rolls up in full, roughly 4×MaxSummaryTokens characters, plus
-	// one window's new turns, and LLMSummarizerConfig.MaxTranscriptChars
-	// (200,000 characters by default) must comfortably exceed that. When the
-	// summaries leave the new turns no room under it, LLMSummarizer refuses the
-	// roll-up before calling its model, and the sliding window summarizes the
-	// window again, once, without rolling the summaries up. They stay in the
-	// prompt: the new summary replaces one only when the window re-reads that
-	// summary's whole range, which takes an OverlapSize of at least the
-	// invocations it covers, and one the window re-reads only in part stays
-	// beside it. The next window adds one more summary, so the bound is not
-	// kept until MaxTranscriptChars is raised, and the compact_events span
-	// records each skipped roll-up. The fallback applies to that refusal only,
-	// reaching the sliding window from an LLMSummarizer, from a type that
-	// embeds one, or from a Summarizer that returns it as is or wrapped with
-	// %w. Any other failure fails the compaction. A Summarizer that refuses
-	// large transcripts by its own rule, or that replaces LLMSummarizer's
-	// refusal with an error not wrapping it, is refused again on the next
-	// window, which is seeded with the same summaries, so the sliding window
-	// stops compacting until the limit is raised.
+	// summary it rolls up in full, roughly 4×MaxSummaryTokens characters (one
+	// summary at the default of zero), plus one window's new turns, and
+	// LLMSummarizerConfig.MaxTranscriptChars (200,000 characters by default)
+	// must comfortably exceed that. When the summaries leave the new turns no
+	// room under it, LLMSummarizer refuses the roll-up before calling its
+	// model, and the sliding window summarizes the window again, once, without
+	// rolling the summaries up. They stay in the prompt: the new summary
+	// replaces one only when the window re-reads that summary's whole range,
+	// which takes an OverlapSize of at least the invocations it covers, and one
+	// the window re-reads only in part stays beside it. The next window adds
+	// one more summary, so the bound is not kept until MaxTranscriptChars is
+	// raised, and the compact_events span records each skipped roll-up. The
+	// fallback applies to that refusal only, reaching the sliding window from
+	// an LLMSummarizer, from a type that embeds one, or from a Summarizer that
+	// returns it as is or wrapped with %w. Any other failure fails the
+	// compaction. A Summarizer that refuses large transcripts by its own rule,
+	// or that replaces LLMSummarizer's refusal with an error not wrapping it,
+	// is refused again on the next window, which is seeded with the same
+	// summaries, so the sliding window stops compacting until the limit is
+	// raised.
 	MaxSummaryTokens int
 
 	// TokenThreshold is the prompt token count at which intra-invocation
