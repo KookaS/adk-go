@@ -143,7 +143,7 @@ type LLMSummarizerConfig struct {
 	// the budget after any previous summary, which is never cut. The error
 	// blames a previous summary only where the arithmetic shows it is the
 	// cause: when the summary alone exceeds the budget; when the other parts,
-	// as rendered, fit the budget without it; or when the summary is at or
+	// at their ordinary caps, fit the budget without it; or when the summary is at or
 	// under the budget but leaves the other parts less room each than their
 	// author label and truncation note need besides their text, room the whole
 	// budget would have left them. A window refused for any other reason gets
@@ -607,6 +607,12 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	// the whole budget among all parts would let the summary overrun its share
 	// by its full length and the window be refused when shrinking the other
 	// parts harder would have fit.
+	//
+	// unshrunk is kept for deciding whether to blame the summary: the shrunk
+	// size has the other parts cut to make room for it, so subtracting the
+	// summary from that would credit them with room they only have because of
+	// it.
+	unshrunk := size
 	summary, summaryParts := summaryChars(events)
 	others := countRenderedParts(events) - summaryParts
 	overhead := s.perPartOverhead(events)
@@ -640,7 +646,7 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	// grows. The summary is named as the cause only where the arithmetic shows
 	// it: alone over the budget, leaving no per-part room that the whole budget
 	// would have left, or standing between the budget and other parts that fit
-	// it on their own.
+	// it on their own at their ordinary caps.
 	//
 	// summary counts the newline joining the summary to the next line, which
 	// the cap above has to reserve; the errors report the rendered lines.
@@ -649,7 +655,7 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	case rendered > s.maxTranscriptChars:
 		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, is %d characters on its own: raise MaxTranscriptChars",
 			size, s.maxTranscriptChars, len(events), rendered)
-	case summary > 0 && others > 0 && ((s.maxTranscriptChars-summary)/others <= overhead && s.maxTranscriptChars/others > overhead || size-summary <= s.maxTranscriptChars):
+	case summary > 0 && others > 0 && ((s.maxTranscriptChars-summary)/others <= overhead && s.maxTranscriptChars/others > overhead || unshrunk-summary <= s.maxTranscriptChars):
 		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, takes %d characters and leaves %d for the other %d parts: raise MaxTranscriptChars",
 			size, s.maxTranscriptChars, len(events), rendered, s.maxTranscriptChars-rendered, others)
 	case summary > 0:
