@@ -194,10 +194,20 @@ type Config struct {
 	//
 	// A window that rolls up summaries under MaxSummaryTokens pulls nothing
 	// back: the summary that covers the overlapped invocations is rolled in
-	// instead, so they reach the summarizer once, as that summary, unless that
-	// summary cannot be rolled up (see MaxSummaryTokens), in which case it
-	// stays in the prompt and the overlapped invocations are not summarized
-	// again.
+	// instead, so they reach the summarizer once, as that summary. If that
+	// summary cannot be rolled up (see MaxSummaryTokens) but another one in
+	// scope is, it stays in the prompt and the overlapped invocations are not
+	// summarized again. A window that rolls up nothing re-reads them as above,
+	// for example: one whose only summary in scope cannot be rolled up, one
+	// whose roll-up the Summarizer refused (see MaxSummaryTokens), and one
+	// holding nothing but overlap.
+	//
+	// With OverlapSize above zero, selection can return a window holding only
+	// turns that are already summarized, for instance after a branch or
+	// isolation-scope change inside or right after the overlap, or behind an
+	// unanswered call. Each compaction then summarizes those turns again, can
+	// leave a second summary of them in the prompt, and may stop advancing for
+	// the rest of the session.
 	OverlapSize int
 
 	// MaxSummaryTokens bounds the summaries a sliding window leaves in the
