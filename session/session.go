@@ -362,13 +362,18 @@ type EventCompaction struct {
 	CompactedContent *genai.Content `json:"compactedContent"`
 
 	// ExcludedEvents are the events inside the range above that this summary
-	// does NOT stand in for. Everything else in the range is covered.
+	// does NOT stand in for. Coverage and holes are about events of the
+	// record's own isolation scope only: every other event of that scope in
+	// the range is covered. An event of another isolation scope is neither
+	// covered nor listed, because prompt assembly applies a record only to
+	// events of its own isolation scope. Records written by earlier versions
+	// may list such events, which is harmless.
 	//
 	// The range alone was not enough. Choosing a window filters events out of
-	// the middle of its own span, by branch, by isolation scope and by what a
-	// retained tail holds back, so an interval covering the ends also covered
-	// the gaps. An event in a gap was dropped from every later prompt having
-	// been summarized by nothing, and its content was simply lost.
+	// the middle of its own span, by branch and by what a retained tail holds
+	// back, so an interval covering the ends also covered the gaps. An event in
+	// a gap was dropped from every later prompt having been summarized by
+	// nothing, and its content was simply lost.
 	//
 	// Recording the holes rather than the membership keeps this small. Holes
 	// are rare, none at all in a single-agent conversation, so this is normally

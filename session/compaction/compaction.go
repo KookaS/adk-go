@@ -189,23 +189,32 @@ type Config struct {
 	// the next sliding window, creating an overlap between consecutive
 	// summaries for continuity. Only meaningful alongside CompactionInterval.
 	//
-	// At the default MaxSummaryTokens of zero it normally has no effect,
-	// because every window then rolls up the summaries before it: the summary that covers
-	// the overlapped invocations is rolled in instead of them, so they reach
-	// the summarizer once, as that summary. The same holds whenever a window
-	// rolls up. A summary that cannot be rolled up (see MaxSummaryTokens)
-	// stays in the prompt, and the overlapped invocations it covers are not
-	// summarized again.
+	// At the default MaxSummaryTokens of zero it usually has no effect,
+	// because a window then rolls up the summaries before it: the summary that
+	// covers the overlapped invocations is rolled in instead of them, so they
+	// reach the summarizer once, as that summary. The same holds whenever a
+	// window rolls up. When a window rolls up one summary and another cannot
+	// be rolled up (see MaxSummaryTokens), that one stays in the prompt and the
+	// overlapped invocations it covers are not summarized again.
 	//
-	// It re-reads earlier invocations only in a window that does not roll up:
-	// with a negative MaxSummaryTokens, with a positive one the summaries are
-	// still under, or when no summary in scope can be rolled up. There the
-	// overlap is repeated, not shared: an invocation pulled back in is
-	// described by both summaries, so the model sees it twice and the prompt
-	// carries roughly OverlapSize invocations of extra text per summary. That
-	// cannot be trimmed away afterwards, because by then the repetition lives
-	// inside summary prose rather than in the ranges. Leave it at zero unless
+	// It re-reads earlier invocations in a window that rolls up nothing, for
+	// example: with a negative MaxSummaryTokens, with a positive one the
+	// summaries are still under, when no summary in scope can be rolled up,
+	// when the Summarizer refuses the roll-up (see MaxSummaryTokens), and when
+	// the window holds nothing but overlap. In all of these the overlap is
+	// repeated, not shared: an invocation pulled back in is described by both
+	// summaries, so the model sees it twice and the prompt carries roughly
+	// OverlapSize invocations of extra text per summary. That cannot be
+	// trimmed away afterwards, because by then the repetition lives inside
+	// summary prose rather than in the ranges. Leave it at zero unless
 	// summaries are visibly losing the thread between windows.
+	//
+	// With OverlapSize above zero, at any MaxSummaryTokens, selection can
+	// return a window holding only turns that are already summarized, for
+	// instance after a branch or isolation-scope change inside or right after
+	// the overlap, or behind an unanswered call. Each compaction then
+	// summarizes those turns again, can leave a second summary of them in the
+	// prompt, and may stop advancing for the rest of the session.
 	OverlapSize int
 
 	// MaxSummaryTokens bounds the summaries a sliding window leaves in the
