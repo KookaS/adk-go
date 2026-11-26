@@ -370,10 +370,13 @@ type EventCompaction struct {
 	// the gaps. An event in a gap was dropped from every later prompt having
 	// been summarized by nothing, and its content was simply lost.
 	//
-	// Recording the holes rather than the membership keeps this bounded. Holes
+	// Recording the holes rather than the membership keeps this small. Holes
 	// are rare, none at all in a single-agent conversation, so this is normally
 	// empty where a membership list would carry one entry per event of the
-	// conversation, for ever, recopied onto every rolling summary.
+	// conversation, for ever, recopied onto every rolling summary. The
+	// exception is a multi-agent conversation in one isolation scope: a
+	// rolling summary names every event of the other branches inside its
+	// range, so its list grows with their share of the conversation.
 	//
 	// It is keyed on the invocation and timestamp rather than the event ID
 	// because event IDs do not survive every storage backend: the Vertex AI

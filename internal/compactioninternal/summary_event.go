@@ -201,6 +201,26 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 		if ev.Timestamp.Before(start) || ev.Timestamp.After(end) {
 			continue
 		}
+		// An event in another isolation scope never shares a prompt with this
+		// record: prompt assembly keeps only the events and records of the
+		// prompt's own isolation scope before it applies any record, and
+		// selection and the fold read coverage only within the event's own
+		// isolation scope. Naming it would protect nothing, and a rolled-up
+		// record spans from the scope's first summary, so under task
+		// delegation, where every dispatch gets its own isolation scope, each
+		// rolling summary would carry one hole per event of every other
+		// dispatch so far.
+		//
+		// An event on another branch of the same isolation scope is still a
+		// hole, even when its own branch summarized it. A Branch "" prompt sees
+		// every branch and applies every branch's records, so without the hole
+		// this record would cover the event there and could subsume the
+		// sibling's summary of it. Those holes grow with the session: each
+		// rolling summary names every such event since its scope's first
+		// summary.
+		if ev.IsolationScope != scope {
+			continue
+		}
 		if _, ok := summarized[ev]; ok {
 			continue
 		}

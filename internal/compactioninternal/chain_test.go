@@ -504,6 +504,76 @@ func TestFoldRollsUpAMemberAnotherScopesRecordSpans(t *testing.T) {
 	}
 }
 
+// TestZeroBudgetWithNothingToRollUpKeepsTheWindow: overlap pulls back a and b,
+// which s1 covers, but s1 cannot be rolled up because the straggler E is
+// stamped inside its range and stored after it. With no seed to stand in for a
+// and b, the window comes back whole, at the default budget as at a positive
+// one, rather than losing its overlap.
+func TestZeroBudgetWithNothingToRollUpKeepsTheWindow(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+		compactionEvent("s1", 4, 1, 3, tokens10),
+		textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+		textEvent("E", "late", 2, "straggler"),
+	}
+	window := []*session.Event{events[0], events[1], events[3], events[4]}
+	for _, budget := range []int{0, 1} {
+		if diff := cmp.Diff([]string{"a", "b", "c", "d"}, ids(withFoldedChain(events, window, budget))); diff != "" {
+			t.Errorf("withFoldedChain(budget %d) mismatch (-want +got):\n%s", budget, diff)
+		}
+	}
+}
+
+// TestRolledUpRecordNamesNoOtherIsolationScopeEvent: the merged range spans a
+// task's events, which live in an isolation scope of their own. No prompt
+// applies the root scope's record to them, so it names none of them as holes,
+// and each scope's prompt still shows every one of its events, raw or
+// summarized.
+func TestRolledUpRecordNamesNoOtherIsolationScopeEvent(t *testing.T) {
+	t.Parallel()
+
+	inTask := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task"
+		return ev
+	}
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+		compactionEvent("s1", 3, 1, 2, tokens10),
+		inTask(textEvent("x", "invx", 4, "task, summarized")),
+		inTask(compactionEvent("sx", 5, 4, 4, tokens10)),
+		inTask(textEvent("y", "invy", 6, "task, raw")),
+		textEvent("c", "inv2", 7, "q2"), modelTextEvent("d", "inv2", 8, "a2"),
+	}
+	window := []*session.Event{events[6], events[7]}
+	folded := withFoldedChain(events, window, 0)
+	if diff := cmp.Diff([]string{"s1", "c", "d"}, ids(folded)); diff != "" {
+		t.Fatalf("folded window mismatch (-want +got):\n%s", diff)
+	}
+	merged, err := newSummaryEvent(folded, events, genai.NewContentFromText("merged", genai.RoleModel), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	merged.ID, merged.Timestamp = "m", at(9)
+	if holes := merged.Actions.Compaction.ExcludedEvents; len(holes) != 0 {
+		t.Errorf("merged record names %d holes, want none", len(holes))
+	}
+
+	all := append(events, merged)
+	for _, tc := range []struct {
+		scope TurnScope
+		want  []string
+	}{
+		{scope: TurnScope{}, want: []string{"m"}},
+		{scope: TurnScope{IsolationScope: "task"}, want: []string{"sx", "y"}},
+	} {
+		if diff := cmp.Diff(tc.want, ids(Apply(visibleTo(tc.scope, all)))); diff != "" {
+			t.Errorf("prompt of isolation scope %q mismatch (-want +got):\n%s", tc.scope.IsolationScope, diff)
+		}
+	}
+}
+
 // TestZeroBudgetFoldsSummariesTooShortToCount: a summary under four characters
 // estimates as zero tokens, and a zero budget still rolls it up.
 func TestZeroBudgetFoldsSummariesTooShortToCount(t *testing.T) {
