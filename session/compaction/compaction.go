@@ -176,16 +176,17 @@ type Config struct {
 	// short at a change of branch or isolation scope, and otherwise once
 	// extending it to a later invocation fails to enlarge it and the event
 	// right after it, such as an unanswered tool call, belongs to an
-	// invocation first seen before that later one. Only that event is looked
-	// at, so a window is also summarized without waiting when the event after
-	// it is not what stops it: an earlier call followed by an auth request on
-	// its response, an event sharing a timestamp with the one that stops it,
-	// an event with no invocation ID, or a call opened by a resumed
-	// invocation, which keeps the position it was first seen at. A turn that
-	// resumes a paused invocation keeps that invocation's ID and does not
-	// count as later, so in a session driven only by resumes the window waits
-	// until a turn with a new invocation arrives. The first summary in a branch and
-	// isolation scope has nothing to be compared with and is always written.
+	// invocation first seen before that later one. Only that event, and the
+	// order in which invocations were first seen, are looked at. So a window
+	// is also summarized without waiting when an auth request on a tool
+	// response follows an earlier call, when the event after it shares a
+	// timestamp with the one that stops it, when that event has no invocation
+	// ID, or when it is a call opened by a resumed invocation, which keeps the
+	// position it was first seen at. A turn that resumes a paused invocation
+	// keeps that invocation's ID and does not count as later, so in a session
+	// driven only by resumes the window waits until a turn with a new
+	// invocation arrives. The first summary in a branch and isolation scope
+	// has nothing to be compared with and is always written.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

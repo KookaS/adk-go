@@ -287,19 +287,20 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // sub-agent's output on its own branch is the ordinary case. The cut before an
 // unanswered call holds it too, until the call is answered, which may be
 // never. Refusing a window that cannot grow would refuse the same one on every
-// later turn. So a refused window is summarized as it is at once when it or a
-// wider candidate is scope-cut, since the slice it is taken from is then
-// fixed, and otherwise once a wider candidate fails to enlarge it and the
-// event right after the window belongs to an invocation first seen before
-// that candidate's end invocation. Otherwise it comes back as nil, to be
-// retried wider once more invocations arrive. The test looks only at the
-// event right after the window, by the order invocations were first seen, so
-// some windows are summarized before a later turn could have enlarged them:
-// when a tool response requests auth, the event after the window is the
-// earlier call rather than the auth request; when events share a timestamp,
-// the event after the window may not be the one that stops it; an event with
-// no invocation ID always counts as earlier; and a resumed invocation keeps
-// its first position, so a call it opens counts as earlier however new.
+// later turn. So a refused window that no later candidate enlarges is
+// summarized as it is: at once when it or a wider candidate is scope-cut,
+// since the slice it is taken from is then fixed, and otherwise once a wider
+// candidate fails to enlarge it and the event right after the window belongs
+// to an invocation first seen before that candidate's end invocation.
+// Otherwise it comes back as nil, to be retried wider once more invocations
+// arrive. The test looks only at the event right after the window, by the
+// order invocations were first seen, so some windows are summarized before a
+// later turn could have enlarged them: when a tool response requests auth, the
+// event after the window is the earlier call rather than the auth request;
+// when events share a timestamp, the event after the window may not be the one
+// that stops it; an event with no invocation ID always counts as earlier; and
+// a resumed invocation keeps its first position, so a call it opens counts as
+// earlier however new.
 func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
 		return nil, false
@@ -466,13 +467,13 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		return skipBlockedHead(scoped), scoped, cut
 	}
 
-	// pinned reports that the largest refused window may never be enlarged:
-	// it or a wider candidate was scope-cut, or a wider candidate failed to
-	// enlarge it and the event right after the refused window belongs to an
-	// invocation first seen before that candidate's end invocation. A scope
-	// cut stays where it is, and the call a window stopped before may never be
-	// answered, so refusing a pinned window could refuse it on every later
-	// turn.
+	// pinned reports that the largest refused window, the one no later
+	// candidate enlarged, may never be enlarged: it was scope-cut, or a wider
+	// candidate failed to enlarge it and was scope-cut or the event right
+	// after the refused window belongs to an invocation first seen before that
+	// candidate's end invocation. A scope cut stays where it is, and the call
+	// a window stopped before may never be answered, so refusing a pinned
+	// window could refuse it on every later turn.
 	var refused []*session.Event
 	pinned := false
 	for k := interval - 1; k < len(newPositions); k++ {
@@ -488,8 +489,9 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		// when the event right after the refused window belongs to an
 		// invocation first seen before endID. An event from endID or a later
 		// invocation may be a call no turn has yet had the chance to answer,
-		// and when no event follows the window, endID sits inside it, so in
-		// both cases a later candidate may still enlarge the window.
+		// and when no event follows the window, the window ends where this
+		// candidate's slice does, so any event a later turn adds extends the
+		// slice. In both cases a later candidate may still enlarge the window.
 		if refused != nil && !strictlyContains(window, refused) {
 			if next := eventAfter(scoped, refused); cut || (next != nil && position[next.InvocationID] < position[endID]) {
 				pinned = true

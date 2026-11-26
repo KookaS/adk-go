@@ -230,6 +230,44 @@ func TestSlidingWindowSucceedingCompactions(t *testing.T) {
 	}
 }
 
+// TestSlidingWindowRefusedWindowWaitsForTheNextInvocation walks two turns: the
+// refused window [c e d], which the newest invocation sits inside, is left
+// alone on the first, and the next invocation enlarges it on the second.
+func TestSlidingWindowRefusedWindowWaitsForTheNextInvocation(t *testing.T) {
+	t.Parallel()
+
+	summarizer := &fakeSummarizer{summary: "sum"}
+	cfg := &compaction.Config{CompactionInterval: 1, Summarizer: summarizer}
+
+	events := []*session.Event{
+		textEvent("e0", "inv0", 1, "q0"),
+		compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
+		textEvent("c", "inv1", 3, "q1"), textEvent("e", "inv2", 4, "q2"),
+		modelTextEvent("d", "inv1", 5, "a1"),
+	}
+	first, err := slidingWindowStored(context.Background(), cfg, &staticSession{events: events})
+	if err != nil {
+		t.Fatalf("first slidingWindowStored() error = %v", err)
+	}
+	if first != nil {
+		t.Errorf("first slidingWindowStored() summarized a window inv3 may still enlarge, want nil")
+	}
+
+	events = append(events, textEvent("f", "inv3", 6, strings.Repeat("q", 60)), modelTextEvent("g", "inv3", 7, "a3"))
+	second, err := slidingWindowStored(context.Background(), cfg, &staticSession{events: events})
+	if err != nil {
+		t.Fatalf("second slidingWindowStored() error = %v", err)
+	}
+	if second == nil {
+		t.Error("second slidingWindowStored() produced no summary")
+	}
+
+	want := [][]string{{"c", "e", "d", "f", "g"}}
+	if diff := cmp.Diff(want, summarizer.windows); diff != "" {
+		t.Errorf("summarizer windows mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // vandalSummarizer rewrites everything it is handed, then returns innocent
 // prose. It stands in for third-party code that took the interface at less than
 // its word.
@@ -954,19 +992,6 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 				textEvent("c", "inv1", 3, "q1"), textEvent("e", "inv2", 4, "q2"),
 				modelTextEvent("d", "inv1", 5, "a1"),
 			},
-		},
-		{
-			// inv3 enlarges the window that waited.
-			name: "a refused window the newest invocation sat inside is enlarged by the next one",
-			cfg:  compaction.Config{CompactionInterval: 1},
-			events: []*session.Event{
-				textEvent("e0", "inv0", 1, "q0"),
-				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
-				textEvent("c", "inv1", 3, "q1"), textEvent("e", "inv2", 4, "q2"),
-				modelTextEvent("d", "inv1", 5, "a1"),
-				textEvent("f", "inv3", 6, strings.Repeat("q", 60)), modelTextEvent("g", "inv3", 7, "a3"),
-			},
-			wantWindow: []string{"c", "e", "d", "f", "g"},
 		},
 		{
 			// [u1] is refused and inv2 does not enlarge it, but inv3 answers c1
