@@ -156,8 +156,10 @@ func survivingRecords(events []*session.Event) []keptRange {
 // recordSet is a set of compaction records drawn from events, in stream order:
 // recs[k] is events[at[k]]. Tail-retention selection fills it with the records
 // visible to the turn by branch and isolation scope (TurnScope.visible, which
-// documents where that differs from the prompt); survivingRecords and
-// newCoverIndex fill it with every record in the session.
+// documents where that differs from the prompt for the default contents path);
+// survivingRecords fills it with every record in the events it is given (the
+// turn's filtered prompt events when called from Apply), and newCoverIndex with
+// every record in the session.
 type recordSet struct {
 	at   []int
 	recs []*session.Event
@@ -177,7 +179,7 @@ func recordsIn(events []*session.Event, keep func(*session.Event) bool) recordSe
 
 // survivingRecordsIn is survivingRecords judged only among the records in set,
 // so subsumption and corrections are decided among the records the caller
-// chose rather than across the whole session.
+// chose rather than among every record in events.
 func survivingRecordsIn(set recordSet) []keptRange {
 	recAt, recs := set.at, set.recs
 	var kept []keptRange
