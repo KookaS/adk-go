@@ -1282,6 +1282,9 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 		budget  int
 		summary string
 		turns   []*session.Event
+		// attachment adds inline data to the summary's part, which renders a
+		// second line that is counted as neither a summary nor another part.
+		attachment bool
 		// want are fragments the error must contain, absent ones it must not.
 		want, absent []string
 	}{
@@ -1322,6 +1325,35 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			want:    []string{"takes 9014 characters and leaves 986 for the other 30 parts"},
 		},
 		{
+			// The summary leaves each of 10 turns exactly the 40 characters of
+			// label and truncation note it needs, so the shrink pass has no
+			// room for any text, while the whole budget would have left 100.
+			name:    "the summary leaves exactly the per-part overhead",
+			budget:  1000,
+			summary: strings.Repeat("s", 570) + " Durable facts: FACT-1",
+			turns:   turns(10, 200),
+			want:    []string{"takes 599 characters and leaves 401 for the other 10 parts"},
+		},
+		{
+			// Thirty one-character turns fit the budget on their own. Each needs
+			// less than its share of what the whole budget leaves per part, but
+			// no shrinking makes room for a summary as long as the budget.
+			name:    "the other parts fit the budget without the summary",
+			budget:  1000,
+			summary: strings.Repeat("s", 971) + " Durable facts: FACT-1",
+			turns:   turns(30, 1),
+			want:    []string{"takes 1000 characters and leaves 0 for the other 30 parts"},
+		},
+		{
+			// Thirty one-character turns render to exactly the budget, so the
+			// summary is all that keeps the window from fitting.
+			name:    "the other parts are exactly the budget without the summary",
+			budget:  239,
+			summary: "FACT-1 noted",
+			turns:   turns(30, 1),
+			want:    []string{"takes 19 characters and leaves 220 for the other 30 parts"},
+		},
+		{
 			// The whole budget leaves the same per-part room the remainder does,
 			// so the summary is not why the window does not fit: the tool lines
 			// render longer than the shrink pass allows for.
@@ -1343,6 +1375,27 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			want:    []string{"includes a previous summary"},
 			absent:  []string{"takes", "on its own"},
 		},
+		{
+			// The whole budget leaves each of 10 turns exactly the 40
+			// characters of overhead and no text, so the window would not fit
+			// without the summary either.
+			name:    "the whole budget leaves exactly the per-part overhead",
+			budget:  400,
+			summary: "FACT-1 noted",
+			turns:   turns(10, 100),
+			want:    []string{"includes a previous summary"},
+			absent:  []string{"takes", "on its own"},
+		},
+		{
+			// The attachment's line is the only other line, and no part is
+			// counted for it, so there is no per-part share to compute.
+			name:       "a summary with an attachment and no other parts",
+			budget:     20,
+			summary:    "FACT-1",
+			attachment: true,
+			want:       []string{"transcript is 43 characters", "includes a previous summary"},
+			absent:     []string{"takes", "on its own"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1354,7 +1407,11 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 				t.Fatalf("NewLLMSummarizer() error = %v", err)
 			}
 
-			_, err = s.SummarizeEvents(t.Context(), append([]*session.Event{previousSummary(tt.summary)}, tt.turns...))
+			seed := previousSummary(tt.summary)
+			if tt.attachment {
+				seed.Actions.Compaction.CompactedContent.Parts[0].InlineData = &genai.Blob{MIMEType: "image/png", Data: []byte{1}}
+			}
+			_, err = s.SummarizeEvents(t.Context(), append([]*session.Event{seed}, tt.turns...))
 
 			if err == nil {
 				t.Fatalf("SummarizeEvents() accepted a window that does not fit under the %d budget with its previous summary whole; the summary was cut to fit", tt.budget)
