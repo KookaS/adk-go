@@ -1670,9 +1670,12 @@ func siblingRecordEvents() []*session.Event {
 
 // visibleTo returns the events visible to scope by branch and isolation scope,
 // which is what the turn's prompt is assembled from for the default contents
-// path, except for the tool sub-branch gap documented on TurnScope.visible. It
-// uses the predicate under test, so it checks selection against that predicate,
-// not against prompt assembly itself.
+// path, except for the tool sub-branch gap documented on TurnScope.visible and
+// the events prompt assembly also drops: empty events, and excluded ones such
+// as credential-request and confirmation calls (isEmptyEvent and
+// shouldExcludeEvent in llminternal's contents processor). No case here holds
+// such an event. It uses the predicate under test, so it checks selection
+// against that predicate, not against prompt assembly itself.
 func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 	var out []*session.Event
 	for _, ev := range events {
@@ -1684,8 +1687,8 @@ func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 }
 
 // TestTailRetentionSelectionAgreesWithTheTurnsPrompt pins that every path in
-// one selection reads the same record set: the records visible to the turn by
-// branch and isolation scope.
+// one selection reads the records visible to the turn by branch and isolation
+// scope rather than any of the sets below.
 //
 // Most cases have a record the turn cannot see that, read by one path and not
 // another, makes the paths disagree about which records survive; the ancestor
@@ -1697,7 +1700,10 @@ func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 // turn's exact branch breaks an ancestor case, whether every path does it (the
 // ancestor record is missed as cover) or only the seeds do (the ancestor record
 // no longer subsumes the turn's own one, which becomes a seed the prompt does
-// not show).
+// not show). Seeds that also read the turn's descendant branches break the
+// descendant case: a descendant record, which the prompt does not apply,
+// subsumes the turn's own one, which the prompt still shows, and drops it from
+// the seeds.
 func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 	t.Parallel()
 
@@ -1777,6 +1783,28 @@ func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 			},
 			scope: TurnScope{Branch: "root.A"},
 			want:  []string{"a1", "a2", "a3", "a4"},
+		},
+		{
+			// SX, on a descendant branch and later in the stream, spans SA's
+			// range, but root.A's prompt does not apply a descendant's records,
+			// so it shows SA. Seeds that also read descendant records let SX
+			// subsume SA and leave SA in the prompt beside the new summary.
+			name: "descendant branch record spans the turn's own record",
+			events: func(*testing.T) []*session.Event {
+				return []*session.Event{
+					on(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+					on(textEvent("x1", "invX1", 1, "X one"), "root.A.x"),
+					on(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+					on(modelTextEvent("x2", "invX1", 2, "X two"), "root.A.x"),
+					on(compactionEvent("SA", 3, 1, 2, "summary of A", excl("invX1", 1), excl("invX1", 2)), "root.A"),
+					on(compactionEvent("SX", 4, 1, 2, "summary of X", excl("invA1", 1), excl("invA1", 2)), "root.A.x"),
+					on(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+					on(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+					on(textEvent("a5", "invA3", 7, "A five"), "root.A"),
+				}
+			},
+			scope: TurnScope{Branch: "root.A"},
+			want:  []string{"SA", "a3", "a4"},
 		},
 		{
 			// Route A: another scope's fold spans rb's range and would subsume
