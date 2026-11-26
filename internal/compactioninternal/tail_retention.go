@@ -421,8 +421,8 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		// different conversation: a sub-agent would spend its one allowed
 		// compaction on a sibling branch, its own prompt would not shrink by a
 		// token, and the progress gate would then stand down for the rest of an
-		// over-threshold turn -- the one strategy that bounds growth, disabled
-		// by having compacted the wrong thing. The sibling, meanwhile, has
+		// over-threshold turn -- the strategy that bounds growth mid-turn,
+		// disabled by having compacted the wrong thing. The sibling, meanwhile, has
 		// events summarized with none of the raw tail EventRetentionSize
 		// promises to keep.
 		if !scope.visible(ev) {
