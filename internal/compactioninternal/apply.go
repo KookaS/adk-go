@@ -150,11 +150,14 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 // in stream order: usable, not inverted, not subsumed, with corrections of the
 // same range folded in.
 func survivingRecords(events []*session.Event) []keptRange {
-	return survivingRecordsIn(events, recordsIn(events, func(*session.Event) bool { return true }))
+	return survivingRecordsIn(recordsIn(events, func(*session.Event) bool { return true }))
 }
 
-// recordSet is the compaction records one prompt applies, in stream order:
-// recs[k] is events[at[k]].
+// recordSet is a set of compaction records drawn from events, in stream order:
+// recs[k] is events[at[k]]. Tail-retention selection fills it with the records
+// visible to the turn by branch and isolation scope (TurnScope.visible, which
+// documents where that differs from the prompt); survivingRecords and
+// newCoverIndex fill it with every record in the session.
 type recordSet struct {
 	at   []int
 	recs []*session.Event
@@ -173,9 +176,9 @@ func recordsIn(events []*session.Event, keep func(*session.Event) bool) recordSe
 }
 
 // survivingRecordsIn is survivingRecords judged only among the records in set,
-// so subsumption and corrections are decided among the records one prompt
-// applies rather than across the whole session.
-func survivingRecordsIn(events []*session.Event, set recordSet) []keptRange {
+// so subsumption and corrections are decided among the records the caller
+// chose rather than across the whole session.
+func survivingRecordsIn(set recordSet) []keptRange {
 	recAt, recs := set.at, set.recs
 	var kept []keptRange
 	for k, ev := range recs {

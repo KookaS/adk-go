@@ -1668,8 +1668,11 @@ func siblingRecordEvents() []*session.Event {
 	}
 }
 
-// visibleTo returns the events scope can see, which is what the turn's prompt
-// is assembled from.
+// visibleTo returns the events visible to scope by branch and isolation scope,
+// which is what the turn's prompt is assembled from except for the tool
+// sub-branch gap documented on TurnScope.visible. It uses the predicate under
+// test, so it checks selection against that predicate, not against prompt
+// assembly itself.
 func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 	var out []*session.Event
 	for _, ev := range events {
@@ -1681,14 +1684,17 @@ func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 }
 
 // TestTailRetentionSelectionAgreesWithTheTurnsPrompt pins that every path in
-// one selection reads the same record set: the records the turn can see.
+// one selection reads the same record set: the records visible to the turn by
+// branch and isolation scope.
 //
-// Each case has a record the turn cannot see that, read by one path and not
-// another, makes the paths disagree about which records survive. Whatever the
-// window, it must be built from the turn's own prompt: every raw event in it is
-// raw in that prompt, and every seed is a summary that prompt shows. A path
-// reading a wider or narrower set breaks one of the two, as each earlier fix
-// for one path did for the next.
+// Most cases have a record the turn cannot see that, read by one path and not
+// another, makes the paths disagree about which records survive; the ancestor
+// case has a record the turn can see but that is not on its own branch.
+// Whatever the window, it must be built from the turn's own prompt (as
+// visibleTo models it): every raw event in it is raw in that prompt, and every
+// seed is a summary that prompt shows. Reading the whole session or the whole
+// isolation scope breaks a sibling or another-scope case, and reading only the
+// turn's exact branch breaks the ancestor case.
 func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 	t.Parallel()
 
@@ -1729,6 +1735,24 @@ func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 			},
 			scope: TurnScope{Branch: "root.A"},
 			want:  []string{"a1", "a2", "a3", "a4"},
+		},
+		{
+			// SR, on the ancestor branch, summarizes r1 and r2, which root.A's
+			// prompt shows only as SR. A record set narrowed to root.A alone
+			// misses SR and offers r1 and r2 raw.
+			name: "ancestor branch record",
+			events: func(*testing.T) []*session.Event {
+				return []*session.Event{
+					on(textEvent("r1", "invR", 1, "root one"), "root"),
+					on(modelTextEvent("r2", "invR", 2, "root two"), "root"),
+					on(compactionEvent("SR", 3, 1, 2, "root summary"), "root"),
+					on(textEvent("a1", "invA1", 4, "A one"), "root.A"),
+					on(modelTextEvent("a2", "invA1", 5, "A two"), "root.A"),
+					on(textEvent("a3", "invA2", 6, "A three"), "root.A"),
+				}
+			},
+			scope: TurnScope{Branch: "root.A"},
+			want:  []string{"a1", "a2"},
 		},
 		{
 			// Route A: another scope's fold spans rb's range and would subsume
