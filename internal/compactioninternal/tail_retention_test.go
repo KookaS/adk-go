@@ -1669,10 +1669,10 @@ func siblingRecordEvents() []*session.Event {
 }
 
 // visibleTo returns the events visible to scope by branch and isolation scope,
-// which is what the turn's prompt is assembled from except for the tool
-// sub-branch gap documented on TurnScope.visible. It uses the predicate under
-// test, so it checks selection against that predicate, not against prompt
-// assembly itself.
+// which is what the turn's prompt is assembled from for the default contents
+// path, except for the tool sub-branch gap documented on TurnScope.visible. It
+// uses the predicate under test, so it checks selection against that predicate,
+// not against prompt assembly itself.
 func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 	var out []*session.Event
 	for _, ev := range events {
@@ -1689,12 +1689,15 @@ func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 //
 // Most cases have a record the turn cannot see that, read by one path and not
 // another, makes the paths disagree about which records survive; the ancestor
-// case has a record the turn can see but that is not on its own branch.
+// cases have a record the turn can see but that is not on its own branch.
 // Whatever the window, it must be built from the turn's own prompt (as
 // visibleTo models it): every raw event in it is raw in that prompt, and every
 // seed is a summary that prompt shows. Reading the whole session or the whole
-// isolation scope breaks a sibling or another-scope case, and reading only the
-// turn's exact branch breaks the ancestor case.
+// isolation scope breaks a sibling or another-scope case. Reading only the
+// turn's exact branch breaks an ancestor case, whether every path does it (the
+// ancestor record is missed as cover) or only the seeds do (the ancestor record
+// no longer subsumes the turn's own one, which becomes a seed the prompt does
+// not show).
 func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 	t.Parallel()
 
@@ -1753,6 +1756,27 @@ func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
 			},
 			scope: TurnScope{Branch: "root.A"},
 			want:  []string{"a1", "a2"},
+		},
+		{
+			// SR, on the ancestor branch and later in the stream, spans SA's
+			// range, so root.A's prompt applies SR and not SA. Seeds judged
+			// among root.A's own records alone keep SA as a seed.
+			name: "ancestor branch record subsumes the turn's own record",
+			events: func(*testing.T) []*session.Event {
+				return []*session.Event{
+					on(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+					on(textEvent("r1", "invR1", 1, "R one"), "root"),
+					on(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+					on(modelTextEvent("r2", "invR1", 2, "R two"), "root"),
+					on(compactionEvent("SA", 3, 1, 2, "summary of A", excl("invR1", 1), excl("invR1", 2)), "root.A"),
+					on(compactionEvent("SR", 4, 1, 2, "summary of R", excl("invA1", 1), excl("invA1", 2)), "root"),
+					on(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+					on(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+					on(textEvent("a5", "invA3", 7, "A five"), "root.A"),
+				}
+			},
+			scope: TurnScope{Branch: "root.A"},
+			want:  []string{"a1", "a2", "a3", "a4"},
 		},
 		{
 			// Route A: another scope's fold spans rb's range and would subsume

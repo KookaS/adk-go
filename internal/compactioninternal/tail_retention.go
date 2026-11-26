@@ -62,7 +62,8 @@ type TurnScope struct {
 // needed to do the same here. For a Branch "" turn such an event is visible
 // here and absent from the prompt, so selection can disagree with the prompt
 // about it; when it sits between a call and its response, the root window
-// trims to nothing for the rest of the session.
+// trims to nothing for the rest of the session once that call reaches the head
+// of the window.
 func (s TurnScope) visible(ev *session.Event) bool {
 	return ev != nil &&
 		utils.EventBelongsToBranch(s.Branch, ev.Branch) &&
@@ -394,17 +395,18 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 	}
 
 	// One record set for the whole selection: the records visible to this turn
-	// by branch and isolation scope, which are the ones its prompt applies
-	// except for the tool sub-branch gap documented on TurnScope.visible. Every
-	// question below that depends on which records survive -- coverage of a
-	// candidate, subsumption and correction grouping when choosing seeds, and
-	// which records are fold candidates -- is answered from this set and
-	// nothing else. Whether a fold claims an unsummarized event reads raw
-	// events, not records, and deliberately wider: see claimsUnsummarized. A
-	// path reading a different record set disagreed with the others about which
-	// records survive: the cover index reading the whole isolation scope while
-	// the seeds read the visible records handed the summarizer the same events
-	// twice, once inside a seed and once raw.
+	// by branch and isolation scope, which are the ones its prompt applies for
+	// the default contents path, except for the tool sub-branch gap documented
+	// on TurnScope.visible. Every question below that depends on which records
+	// survive -- coverage of a candidate, subsumption and correction grouping
+	// when choosing seeds, and which records are fold candidates -- is answered
+	// from this set and nothing else. Whether a fold claims an unsummarized
+	// event reads raw events beyond the visible set, deliberately, and as
+	// records only the other folds, which are drawn from it: see
+	// claimsUnsummarized. A path reading a different record set disagreed with
+	// the others about which records survive: the cover index reading the whole
+	// isolation scope while the seeds read the visible records handed the
+	// summarizer the same events twice, once inside a seed and once raw.
 	turn := recordsIn(events, scope.visible)
 
 	var candidates []*session.Event
@@ -613,9 +615,9 @@ func dropUnsummarizedClaims(events []*session.Event, folds []keptRange, inWindow
 // compacted.
 //
 // An event on any other branch of the same isolation scope is scanned, sibling
-// branches included, even though the turn that folds cannot see it. A Branch
-// "" turn sees every branch and applies the new record, so covering a sibling's
-// straggler would drop it from that turn's prompt unsummarized.
+// and descendant branches included, whose events the folding turn cannot see.
+// A Branch "" turn sees every branch and applies the new record, so covering a
+// sibling's straggler would drop it from that turn's prompt unsummarized.
 func claimsUnsummarized(events []*session.Event, self int, folds []keptRange, inWindow map[*session.Event]struct{}) bool {
 	k := folds[self]
 	scope := events[k.src].IsolationScope
