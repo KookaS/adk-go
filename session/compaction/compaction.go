@@ -193,7 +193,10 @@ type Config struct {
 	//
 	// A window that rolls up summaries under MaxSummaryTokens pulls nothing
 	// back: the summary that covers the overlapped invocations is rolled in
-	// instead, so they reach the summarizer once, as that summary.
+	// instead, so they reach the summarizer once, as that summary, unless that
+	// summary cannot be rolled up (see MaxSummaryTokens), in which case it
+	// stays in the prompt and the overlapped invocations are not summarized
+	// again.
 	OverlapSize int
 
 	// MaxSummaryTokens bounds the summaries a sliding window leaves in the
@@ -230,7 +233,22 @@ type Config struct {
 	// a rolled-up summary is recompressed, so a detail survives only if each
 	// pass carries it forward, and the start of the prompt changes on every
 	// roll-up, which invalidates a cached prompt prefix. A larger budget rolls
-	// up less often and keeps more of each summary's detail for longer.
+	// up less often and keeps more of each summary's detail for longer. The
+	// budget must comfortably exceed the size of one summary: once a single
+	// rolled-up summary holds more than the budget, every later window rolls
+	// it up again and it is recompressed on every compaction.
+	//
+	// [LLMSummarizer], which the runner supplies when Summarizer is nil,
+	// renders a rolled-up summary whole: MaxToolContentChars does not cut it,
+	// and a transcript over MaxTranscriptChars is shrunk by cutting the other
+	// parts, never the summary. A roll-up's transcript therefore carries
+	// every summary it rolls up in full, roughly 4×MaxSummaryTokens
+	// characters, plus one window's new turns, and
+	// LLMSummarizerConfig.MaxTranscriptChars (200,000 characters by default)
+	// must comfortably exceed that. A roll-up that leaves the new turns no
+	// room is refused, and since the next window is seeded with the same
+	// summaries it is refused again, so the sliding window stops compacting
+	// until MaxTranscriptChars is raised.
 	MaxSummaryTokens int
 
 	// TokenThreshold is the prompt token count at which intra-invocation

@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -103,6 +104,51 @@ func TestFoldedSummaryReplacesTheWholeChain(t *testing.T) {
 	if got := LatestCompactionEvent(append(events, merged)); got == nil || got.ID != "m" {
 		t.Errorf("LatestCompactionEvent() = %v, want the merged record", got)
 	}
+}
+
+// TestRollUpThroughLLMSummarizerKeepsTheWholeSeed: the merged record replaces
+// the summary it rolls up, so the default LLMSummarizer has to hand the model
+// that summary whole. The fact at the end of a summary longer than the default
+// 2,000-character MaxToolContentChars reaches the model.
+func TestRollUpThroughLLMSummarizerKeepsTheWholeSeed(t *testing.T) {
+	t.Parallel()
+
+	const fact = "TAIL_FACT"
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+		compactionEvent("s1", 3, 1, 2, strings.Repeat("a", 2500)+fact),
+		textEvent("c", "inv2", 4, "q2"), modelTextEvent("d", "inv2", 5, "a2"),
+	}
+	m := &fakeModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText("merged", genai.RoleModel)}}}
+	s, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{Model: m})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+	cfg := &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: 1, Summarizer: s}
+	merged, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: events})
+	if err != nil || merged == nil {
+		t.Fatalf("SlidingWindow() = %v, %v; want a summary", merged, err)
+	}
+	merged.ID = "m"
+	if diff := cmp.Diff([]string{"m"}, ids(Apply(append(events, merged)))); diff != "" {
+		t.Fatalf("prompt events mismatch, want the roll-up to replace s1 (-want +got):\n%s", diff)
+	}
+	if got := sentText(m); !strings.Contains(got, fact) {
+		t.Errorf("summarizer request (%d chars) lacks the end of the rolled-up summary", len(got))
+	}
+}
+
+// sentText concatenates the text of every request m received.
+func sentText(m *fakeModel) string {
+	var b strings.Builder
+	for _, req := range m.requests {
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				b.WriteString(p.Text)
+			}
+		}
+	}
+	return b.String()
 }
 
 // TestFoldStaysInScopeAndKeepsHolesRaw: the merged range spans a sibling
