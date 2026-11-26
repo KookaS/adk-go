@@ -1671,11 +1671,12 @@ func siblingRecordEvents() []*session.Event {
 // visibleTo returns the events visible to scope by branch and isolation scope,
 // which is what the turn's prompt is assembled from for the default contents
 // path, except for the tool sub-branch gap documented on TurnScope.visible and
-// the events prompt assembly also drops: empty events, and excluded ones such
-// as credential-request and confirmation calls (isEmptyEvent and
-// shouldExcludeEvent in llminternal's contents processor). No case here holds
-// such an event. It uses the predicate under test, so it checks selection
-// against that predicate, not against prompt assembly itself.
+// the events prompt assembly also drops, such as empty events, excluded ones
+// like credential-request and confirmation calls (isEmptyEvent and
+// shouldExcludeEvent in llminternal's contents processor), and another agent's
+// event that ConvertForeignEvent turns into nothing. No case here holds such an
+// event. It uses the predicate under test, so it checks selection against that
+// predicate, not against prompt assembly itself.
 func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
 	var out []*session.Event
 	for _, ev := range events {
