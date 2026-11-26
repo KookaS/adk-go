@@ -384,8 +384,19 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		}
 	}
 
+	// One record set for the whole selection: the records this turn can see by
+	// branch and isolation scope, which are the ones its prompt applies. Every
+	// question below that depends on which records survive -- coverage of a
+	// candidate, subsumption and correction grouping when choosing seeds, and
+	// whether a fold claims an unsummarized event -- is answered from this set
+	// and nothing else. Any path that read a wider or narrower set disagreed
+	// with the others about which records survive: the cover index reading the
+	// whole isolation scope while the seeds read the visible records handed
+	// the summarizer the same events twice, once inside a seed and once raw.
+	turn := recordsIn(events, scope.visible)
+
 	var candidates []*session.Event
-	cover := newCoverIndex(events)
+	cover := newCoverIndexIn(turn)
 	for i, ev := range events {
 		if ev == nil || hasCompaction(ev) {
 			continue
@@ -457,7 +468,7 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		// merging across the boundary.
 		return window
 	}
-	return append(rollingSeeds(events, window, scope), window...)
+	return append(rollingSeeds(events, window, scope, turn), window...)
 }
 
 // rollingSeeds returns one seed per in-scope summary that can be folded safely,
@@ -483,18 +494,21 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 // The seed carries the summary's branch and isolation scope. It stands in for
 // events that had them, and leaving the scope empty would make every summary
 // built on top of it universally visible.
-func rollingSeeds(events, window []*session.Event, scope TurnScope) []*session.Event {
+//
+// turn is the record set the caller selected candidates against, so the seeds
+// and the window agree about which records survive.
+func rollingSeeds(events, window []*session.Event, scope TurnScope, turn recordSet) []*session.Event {
 	inWindow := make(map[*session.Event]struct{}, len(window))
 	for _, ev := range window {
 		inWindow[ev] = struct{}{}
 	}
 	var folds []keptRange
-	// Which records survive is judged among the records this turn's prompt
-	// applies, as prompt assembly judges it. Judged across the whole session,
-	// another scope's or a sibling branch's record could subsume one of this
-	// scope's, or read as a correction of it, and keep it out of the seeds
-	// while the prompt still shows it, as a second summary for good.
-	for _, k := range survivingRecordsIn(events, scope.visible) {
+	// Which records survive is judged among the records this turn can see by
+	// branch and isolation scope. Judged across the whole session, another
+	// scope's or a sibling branch's record could subsume one of this scope's,
+	// or read as a correction of it, and keep it out of the seeds while the
+	// prompt still shows it, as a second summary for good.
+	for _, k := range survivingRecordsIn(events, turn) {
 		rec := events[k.src]
 		// Scoped to the window's own branch and isolation scope: a sibling's
 		// summary is not this one's to fold, and an ancestor branch's record,
