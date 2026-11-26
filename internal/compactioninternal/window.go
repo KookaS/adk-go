@@ -486,22 +486,21 @@ func UncoveredEvents(sess session.Session) int {
 // of its ID that are open when it arrives, or that were carried into its
 // group; a response arriving with none open is linked to the last closed
 // group and to the waiting long-running calls. The comments in the body give
-// the grouping. A linked exchange with
-// a stuck member stays raw whole, but only as far as the links reach, so the
-// approximation can still leave part of an exchange raw while the rest is
-// summarized. Known cases include a call with no ID, which is linked to
-// nothing; a call whose answer arrives after its ID was reused; and a
-// long-running call's final result when the ID was reused while the call
-// waited and the reuse, together with carrying or an earlier surplus
-// response, takes the call out of the result's links. These are examples,
-// not a complete list.
+// the grouping. A linked exchange with a stuck member stays raw whole, but
+// only as far as the links reach, so the approximation can still leave part
+// of an exchange raw while the rest is summarized. Known cases include a call
+// with no ID, which is linked to nothing; a call whose answer arrives after
+// its ID was reused; and a long-running call's final result when the ID was
+// reused while the call waited and the reuse, together with carrying or an
+// earlier surplus response, takes the call out of the result's links. These
+// are examples, not a complete list.
 //
 // Linking too much keeps more raw than needed. For example, parallel
 // branches reusing an open ID are linked across scopes, so their exchanges
-// stay raw even when nothing is tied, and one unanswered tied call keeps every later exchange of its
-// ID in the same invocation raw with it, and the first exchange of the
-// invocation that next reuses the ID, whose first response the call is
-// carried to.
+// stay raw even when nothing is tied, and one unanswered tied call keeps
+// every later exchange of its ID in the same invocation raw with it, and the
+// first exchange of the invocation that next reuses the ID, whose first
+// response the call is carried to.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -521,8 +520,9 @@ func UncoveredEvents(sess session.Session) int {
 // drops a raw call that has an ID, is not long-running and has no raw
 // response, so it is in neither the prompt nor a summary. A later response
 // to an already summarized call that is not long-running, tied with another
-// scope's event, also stays raw with no call and is dropped. Adding the branch to a hole reference would let tied events be covered,
-// and needs a change to session.EventRef.
+// scope's event, also stays raw with no call and is dropped. Adding the
+// branch to a hole reference would let tied events be covered, and needs a
+// change to session.EventRef.
 func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.Event]bool {
 	type instant struct {
 		invocation string
