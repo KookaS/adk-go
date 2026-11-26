@@ -1230,17 +1230,19 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 			// The summary's function call is cut at the per-part cap and
 			// written under its 20-character author, so that author bounds
 			// the wrapper. Leaving it out sizes the cap for the 4-character
-			// user label and the shrunk window overshoots.
+			// user label and the shrunk window overshoots. The summary text
+			// is longer than the 45-character cap, so cutting it would drop
+			// FACT-1.
 			name: "a function call on the summary is charged for its author",
 			seed: func() *session.Event {
-				ev := previousSummary("FACT-1")
+				ev := previousSummary(strings.Repeat("s", 40) + " Durable facts: FACT-1")
 				ev.Author = strings.Repeat("a", 20)
 				ev.LLMResponse.Content.Parts = append(ev.LLMResponse.Content.Parts, &genai.Part{
 					FunctionCall: &genai.FunctionCall{Name: "f", Args: map[string]any{"k": strings.Repeat("x", 1000)}},
 				})
 				return ev
 			}(),
-			budget: 329,
+			budget: 385,
 			turns:  2,
 		},
 		{
