@@ -406,6 +406,67 @@ func TestApplyEqualRangeSummariesKeepCoverage(t *testing.T) {
 	}
 }
 
+// TestApplySameRangeSummariesOfTwoScopes pins how records of different branch
+// scopes over one identical range are decided.
+//
+// Two invocations on different branches whose first and last events share
+// timestamps give each scope's summary the same range, each naming the other
+// scope's events as holes. Neither stands in for the other, so both have to
+// stand. Evicting the earlier one by position, or folding the two together
+// when the summarizer returned the same text twice, put one scope or both back
+// raw, and selection then chose them again on every turn.
+func TestApplySameRangeSummariesOfTwoScopes(t *testing.T) {
+	t.Parallel()
+
+	turns := func() []*session.Event {
+		return []*session.Event{
+			textEvent("a1", "invA", 1, "a1"),
+			onScope(modelTextEvent("b1", "invB", 1, "b1"), "fan.b", ""),
+			modelTextEvent("a2", "invA", 2, "a2"),
+			onScope(modelTextEvent("b2", "invB", 2, "b2"), "fan.b", ""),
+		}
+	}
+	scopeA := func(id string, ts int, text string) *session.Event {
+		return compactionEvent(id, ts, 1, 2, text, excl("invB", 1), excl("invB", 2))
+	}
+	scopeB := func(id string, ts int, text string) *session.Event {
+		return onScope(compactionEvent(id, ts, 1, 2, text, excl("invA", 1), excl("invA", 2)), "fan.b", "")
+	}
+	tests := []struct {
+		name    string
+		records []*session.Event
+		want    []string
+	}{
+		{
+			name:    "different text",
+			records: []*session.Event{scopeA("sA", 3, "SUM-A"), scopeB("sB", 4, "SUM-B")},
+			want:    []string{"sA", "sB"},
+		},
+		{
+			name:    "same text",
+			records: []*session.Event{scopeA("sA", 3, "SUM"), scopeB("sB", 4, "SUM")},
+			want:    []string{"sA", "sB"},
+		},
+		{
+			// Judged by coverage instead of position, so a later record of
+			// another scope that does stand in for everything, such as one
+			// mixing branches, still evicts.
+			name:    "later record covering both scopes",
+			records: []*session.Event{scopeB("sB", 3, "SUM-B"), compactionEvent("mixed", 4, 1, 2, "SUM-ALL")},
+			want:    []string{"mixed"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := Apply(append(turns(), tc.records...))
+			if diff := cmp.Diff(tc.want, ids(got)); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestApplyPreservesStreamOrder pins that Apply does not reorder by timestamp.
 //
 // Clock skew between writers, or the microsecond truncation the SQL backend

@@ -115,10 +115,10 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 			// callers can also build directly.
 			continue
 		}
-		if isSubsumedAmong(i, ev.Actions.Compaction, recAt, recs) {
+		if isSubsumedAmong(i, ev, recAt, recs) {
 			continue
 		}
-		pos, folded := foldCorrections(i, ev.Actions.Compaction, recAt, recs)
+		pos, folded := foldCorrections(i, ev, recAt, recs)
 		kept = append(kept, keptRange{index: pos, src: i, rng: folded})
 	}
 
@@ -494,7 +494,7 @@ func newCoverIndex(events []*session.Event) coverIndex {
 		// not be summarized either, which puts it outside the bound tail
 		// retention exists to enforce, permanently, one event per lost append
 		// race.
-		if isSubsumedAmong(recAt[k], ev.Actions.Compaction, recAt, recs) {
+		if isSubsumedAmong(recAt[k], ev, recAt, recs) {
 			continue
 		}
 		// Contentless records are skipped for the same reason, and this is the
@@ -510,7 +510,7 @@ func newCoverIndex(events []*session.Event) coverIndex {
 		if !HasUsableSummary(ev) {
 			continue
 		}
-		pos, folded := foldCorrections(recAt[k], ev.Actions.Compaction, recAt, recs)
+		pos, folded := foldCorrections(recAt[k], ev, recAt, recs)
 		idx.at = append(idx.at, pos)
 		idx.rngs = append(idx.rngs, folded)
 	}
@@ -548,25 +548,29 @@ func newCoverIndex(events []*session.Event) coverIndex {
 // summary of it, which is visible and recoverable. Ignoring one that was needed
 // deletes conversation. When records disagree, the claim of absence wins.
 //
-// Scoped to records that share an interval *and* the same summary text, which
-// is what a correction is: the repair pass copies the content verbatim and only
-// adds a hole. Two independent summaries can also span one interval, when
-// several events share a timestamp, and those describe different events. Merging
-// their holes and keeping one would discard the other's content while claiming
-// its range, which is the loss this function exists to prevent, arriving by a
+// Scoped to records that share an interval, a branch and isolation scope, and
+// the same summary text, which is what a correction is: the repair pass copies
+// the record verbatim and only adds a hole. Records of two scopes over one
+// interval each name the other's events as holes, so folding them on matching
+// text, which a summarizer can return twice, made both cover nothing. Two
+// independent summaries can also span one interval, when several events share
+// a timestamp, and those describe different events. Merging their holes and
+// keeping one would discard the other's content while claiming its range,
+// which is the loss this function exists to prevent, arriving by a
 // different route. Folding across overlapping but different ranges would be
 // worse still: a stale record would keep events raw for ever.
 //
 // Takes a pre-collected record list rather than the whole session: asking this
 // per record while rescanning the events cost records times events on the
 // selection path. at[k] is the position of recs[k] in that event slice, and i
-// is the position of rng's own record.
-func foldCorrections(i int, rng *session.EventCompaction, at []int, recs []*session.Event) (int, *session.EventCompaction) {
+// is the position of self, the record being folded into.
+func foldCorrections(i int, self *session.Event, at []int, recs []*session.Event) (int, *session.EventCompaction) {
+	rng := self.Actions.Compaction
 	earliest := i
 	var extra []session.EventRef
 	for k, other := range recs {
 		o := other.Actions.Compaction
-		if o == rng || !sameRange(o, rng) || !sameSummaryContent(o, rng) {
+		if o == rng || !sameRange(o, rng) || !sameScope(other, self) || !sameSummaryContent(o, rng) {
 			continue
 		}
 		earliest = min(earliest, at[k])

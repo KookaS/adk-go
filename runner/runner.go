@@ -340,31 +340,26 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// Every pass re-reads the session and runs the same race check, plugin
 	// pass, span and repair as the first. Selection only returns a window
 	// holding an event no summary stands in for yet, but a stored summary can
-	// still cover nothing new: a plugin can rewrite its record, and two
-	// summaries over one exact range evict each other. So each pass after the
-	// first checks that the previous one lowered the count of uncovered events,
-	// and stops before summarizing when it did not. A plugin rewrite then costs
-	// one summarizer call per turn instead of every pass.
+	// still cover nothing new, because a plugin can rewrite its record. So each
+	// pass after the first checks that the previous one lowered the count of
+	// uncovered events, and stops before summarizing when it did not. A plugin
+	// rewrite then costs one summarizer call per turn instead of every pass.
 	//
-	// Same-range eviction is not fully contained by that check. When scopes of
-	// different invocations span one exact range and the summarizer writes
-	// different text each time, one pass can lower the count by evicting the
-	// other scope's summary while storing its own, so a turn makes two or three
-	// calls with no net progress, and a scope whose window comes after them in
-	// the slice is not reached. Making that eviction apply only within one
-	// branch and isolation scope would end it, but tail-retention records span
-	// several branches under one, and two records that both survive over one
-	// range would put the same events in a prompt twice, so it is left for a
-	// change that can tell the two apart. A concurrent invocation appending
-	// meanwhile can stop the loop early too; the next turn picks up where this
-	// one left off.
+	// Summaries of different scopes over one exact range, which two
+	// invocations on different branches with tied first and last timestamps
+	// produce, do not evict each other: an identical range supersedes only
+	// within one branch and isolation scope. A concurrent invocation appending
+	// meanwhile can stop the loop early; the next turn picks up where this one
+	// left off.
 	//
 	// The cap bounds the summarizer calls one turn can wait on when every pass
-	// does make progress. The framework adds no deadline on top of it: each
-	// call runs on the caller's context, so a caller who wants the turn bounded
-	// sets a deadline there, and a framework-chosen timeout would cut off a
-	// slow summarizer the caller was willing to wait for and then repeat the
-	// same window on the next turn.
+	// does make progress. The turn as a whole gets no deadline beyond the one
+	// on the caller's context, which every call runs on, so a caller who wants
+	// the turn bounded sets it there. Each call has its own bound only when
+	// the runner installed the default summarizer, which times out after
+	// defaultSummarizerTimeout; a turn-level timeout would cut off a slow
+	// summarizer the caller chose to wait for and repeat the same window on
+	// the next turn.
 	pending := -1
 	for range maxSlidingWindowPasses {
 		stored, left, err := r.slidingWindowPass(ctx, storedSession, ictx, pending)

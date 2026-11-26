@@ -162,7 +162,7 @@ func LatestCompactionEvent(events []*session.Event) *session.Event {
 		// next window re-summarize everything the broken record covered.
 		// Substitution keys off the stronger predicate, which is what stops a
 		// contentless record from standing in as conversation.
-		if isSubsumedAmong(i, ev.Actions.Compaction, at, recs) {
+		if isSubsumedAmong(i, ev, at, recs) {
 			continue
 		}
 		latest = ev
@@ -171,8 +171,10 @@ func LatestCompactionEvent(events []*session.Event) *session.Event {
 }
 
 // isSubsumedAmong is isCompactionSubsumed against a pre-collected record list.
-// at[k] is the position of recs[k] in the original event slice.
-func isSubsumedAmong(i int, rng *session.EventCompaction, at []int, recs []*session.Event) bool {
+// at[k] is the position of recs[k] in the original event slice, and i is the
+// position of self, the record being judged.
+func isSubsumedAmong(i int, self *session.Event, at []int, recs []*session.Event) bool {
+	rng := self.Actions.Compaction
 	for k, other := range recs {
 		j := at[k]
 		// HasUsableSummary rather than hasCompaction: only a record carrying
@@ -202,19 +204,32 @@ func isSubsumedAmong(i int, rng *session.EventCompaction, at []int, recs []*sess
 		// winner excludes fall back to raw, which is visible, and visible is
 		// the safe direction. adk-python decides an identical range the same
 		// way, by position, with no hole comparison at all.
-		if sameRange(o, rng) {
+		//
+		// Only between records of one branch and isolation scope, which is
+		// what a re-summarization or a correction is: every writer here builds
+		// a record from one scope's events and gives it that scope, and a
+		// correction copies its original's. Records of different scopes over
+		// one range summarize different events, each naming the other's as
+		// holes, so neither stands in for the other. Evicting by position
+		// anyway discarded one, both scopes then counted as new for ever and
+		// pinned every later window, and compaction stopped for the rest of
+		// the session. Such records are judged by coverage below like any
+		// other pair, which still lets one that does cover everything, an
+		// adk-python record mixing branches say, evict the other.
+		if sameRange(o, rng) && sameScope(other, self) {
 			// Later wins, and the holes of every record over this interval are
 			// folded into whichever survives, so a correction cannot take its
 			// straggler with it when it loses.
 			//
 			// This cannot tell a re-summarization from two independent
-			// summaries that happen to span one instant. Distinguishing them
-			// needs to know which events each record was built from, and the
-			// record stores holes rather than membership, deliberately, because
-			// membership grows with the conversation. Preferring the later
-			// record keeps the documented property that a re-summarized range
-			// never appears twice in one prompt, at the cost of the rarer case
-			// where two records over one instant describe different events.
+			// summaries of one scope that happen to span one instant.
+			// Distinguishing them needs to know which events each record was
+			// built from, and the record stores holes rather than membership,
+			// deliberately, because membership grows with the conversation.
+			// Preferring the later record keeps the documented property that a
+			// re-summarized range never appears twice in one prompt, at the
+			// cost of the rarer case where two records over one instant
+			// describe different events.
 			if j > i {
 				return true
 			}
@@ -350,7 +365,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		position[id] = i
 	}
 	// skip reports whether an event stays out of the window: one no summary can
-	// cover, or one already summarized within the new invocations.
+	// cover, one kept raw with such an event (its tool-call partner, or an
+	// event sharing that partner's instant, transitively), or one already
+	// summarized within the new invocations.
 	//
 	// Uncoverable events stay raw whatever is chosen, so summarizing them only
 	// repeats them. Behind a pending call, which pins the start of the slice,
@@ -425,9 +442,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 
 // UncoveredEvents counts the events of sess that no stored summary stands in
 // for, with the coverage test selection uses. Unlike selection's count of new
-// invocations it includes events no summary can cover and events with no
-// invocation ID, but a summary changes neither, so a stored summary that does
-// not lower it made no progress.
+// invocations it includes the events selection keeps raw, which no summary
+// lowers it by, and events with no invocation ID, which a summary does cover.
+// Either way a stored summary that does not lower it covered nothing new.
 func UncoveredEvents(sess session.Session) int {
 	if sess == nil {
 		return 0
@@ -443,11 +460,14 @@ func UncoveredEvents(sess session.Session) int {
 	return n
 }
 
-// uncoverableEvents returns the uncovered events no scoped summary can cover:
-// those sharing their invocation and microsecond with an event of another
-// branch or isolation scope, and, so that a tool exchange is never split, the
-// uncovered events holding the other half of a call or response among them,
-// together with everything sharing their instant.
+// uncoverableEvents returns the uncovered events selection keeps raw: those no
+// scoped summary can cover, because they share their invocation and
+// microsecond with an event of another branch or isolation scope, and, so that
+// a tool exchange is never split, the uncovered events holding the other half
+// of a call or response among them, together with every event sharing such a
+// partner's instant. The rule applies again to what that adds, so the set
+// chains through exchanges and instants until it stops growing. Events with no
+// invocation ID take part like any other.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -476,26 +496,41 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	type scopeKey struct{ branch, isolation string }
 	scopes := make(map[instant][]scopeKey)
 	uncovered := make(map[instant][]*session.Event)
-	// Uncovered events by the obligation IDs they open and close.
-	opens := make(map[string][]*session.Event)
-	closes := make(map[string][]*session.Event)
+	isUncovered := make(map[*session.Event]bool)
+	// Each response is paired with the nearest earlier obligation of its ID
+	// still open, as longestSelfContainedPrefix pairs them. Pairing on the
+	// bare ID linked every exchange that reused one, so a model repeating an
+	// ID kept an unrelated turn raw along with the tied one. Responses are
+	// applied before an event's own obligations, matching it there too.
+	partners := make(map[*session.Event][]*session.Event)
+	open := make(map[string][]*session.Event)
+	// Events with no invocation ID count too. Their holes are keyed by "" and
+	// the timestamp, so they tie like any other, and one can answer a tied
+	// call.
 	for i, ev := range events {
-		if hasCompaction(ev) || ev.InvocationID == "" {
+		if hasCompaction(ev) {
 			continue
 		}
 		k := instantOf(ev)
 		if s := (scopeKey{ev.Branch, ev.IsolationScope}); !slices.Contains(scopes[k], s) {
 			scopes[k] = append(scopes[k], s)
 		}
-		if cover.coversAfter(i, ev) {
-			continue
-		}
-		uncovered[k] = append(uncovered[k], ev)
-		for _, id := range obligationIDs(ev) {
-			opens[id] = append(opens[id], ev)
+		if !cover.coversAfter(i, ev) {
+			uncovered[k] = append(uncovered[k], ev)
+			isUncovered[ev] = true
 		}
 		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			closes[resp.ID] = append(closes[resp.ID], ev)
+			s := open[resp.ID]
+			if len(s) == 0 {
+				continue
+			}
+			call := s[len(s)-1]
+			open[resp.ID] = s[:len(s)-1]
+			partners[call] = append(partners[call], ev)
+			partners[ev] = append(partners[ev], call)
+		}
+		for _, id := range obligationIDs(ev) {
+			open[id] = append(open[id], ev)
 		}
 	}
 
@@ -516,13 +551,9 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 		done[k] = true
 		for _, ev := range uncovered[k] {
 			stuck[ev] = true
-			for _, id := range obligationIDs(ev) {
-				for _, partner := range closes[id] {
-					queue = append(queue, instantOf(partner))
-				}
-			}
-			for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-				for _, partner := range opens[resp.ID] {
+			for _, partner := range partners[ev] {
+				// A covered partner is already summarized and stays so.
+				if isUncovered[partner] {
 					queue = append(queue, instantOf(partner))
 				}
 			}
@@ -532,8 +563,10 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 }
 
 // obligationIDs returns the IDs of the calls and user requests ev opens, the
-// ones a later function response answers. An ID-less call is left out, since
-// nothing can answer it.
+// ones a later function response answers. An ID-less call is left out.
+// Compaction never pairs one, since callObligationKey keeps it open, and
+// pairing it with the next ID-less response the way prompt assembly does would
+// tie unrelated ID-less exchanges together and keep them raw as well.
 func obligationIDs(ev *session.Event) []string {
 	var out []string
 	for _, call := range utils.FunctionCalls(utils.Content(ev)) {
@@ -792,4 +825,9 @@ func namesHole(rng *session.EventCompaction, ref session.EventRef) bool {
 // sameRange reports whether two records cover the identical interval.
 func sameRange(a, b *session.EventCompaction) bool {
 	return a.StartTimestamp.Equal(b.StartTimestamp) && a.EndTimestamp.Equal(b.EndTimestamp)
+}
+
+// sameScope reports whether two events share a branch and isolation scope.
+func sameScope(a, b *session.Event) bool {
+	return a.Branch == b.Branch && a.IsolationScope == b.IsolationScope
 }

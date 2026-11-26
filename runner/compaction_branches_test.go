@@ -15,7 +15,9 @@
 package runner
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -286,6 +288,73 @@ func TestSlidingWindowStopsWhenAPassMakesNoProgress(t *testing.T) {
 	}
 }
 
+// numberedSummarizer is a recordingSummarizer whose every summary has
+// different text, so two summaries never read as corrections of each other.
+type numberedSummarizer struct{ recordingSummarizer }
+
+func (s *numberedSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	res, err := s.recordingSummarizer.SummarizeEvents(ctx, events)
+	if err == nil {
+		res.Content = genai.NewContentFromText(fmt.Sprintf("summary %d", s.calls()), "model")
+	}
+	return res, err
+}
+
+// TestSlidingWindowKeepsCompactingPastSameRangeScopes pins, through
+// Runner.Run, that summaries of two scopes over one exact range both stand,
+// so compaction goes on for the rest of the session.
+//
+// Two invocations on different branches whose first and last events share
+// timestamps produce such summaries. Each one evicted the other as a
+// re-summarization of its range, so both scopes counted as new for ever,
+// pinned the start and end of every window, and from then on each turn left
+// two more events raw.
+func TestSlidingWindowKeepsCompactingPastSameRangeScopes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		summarizer interface {
+			compaction.Summarizer
+			calls() int
+		}
+	}{
+		{"different text", &numberedSummarizer{}},
+		{"same text", &recordingSummarizer{summary: "summary"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, svc := newPassesRunner(t, "llm", nil, &compaction.Config{CompactionInterval: 2, Summarizer: tc.summarizer})
+			base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+			sec := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+			seedSession(t, svc, []*session.Event{
+				seededEvent("a1", "invA", "user", "", sec(1)),
+				seededEvent("b1", "invB", "node_b", "fan.b", sec(1)),
+				seededEvent("a2", "invA", "assistant", "", sec(2)),
+				seededEvent("b2", "invB", "node_b", "fan.b", sec(2)),
+				seededEvent("h1", "invB", "node_h", "fan.h", sec(3)),
+				seededEvent("h2", "invB", "node_h", "fan.h", sec(4)),
+			})
+
+			var raws []int
+			for turn := 1; turn <= 6; turn++ {
+				drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText(fmt.Sprintf("q%d", turn), genai.RoleUser), agent.RunConfig{}))
+				raws = append(raws, rawEventsIn(getSession(t, svc, "u", "s")))
+			}
+			t.Logf("raw events after each turn: %v, %d summarizer calls", raws, tc.summarizer.calls())
+			// At interval 2 a turn is left raw until the next one joins it, so
+			// a session that keeps compacting never holds more than the two
+			// events of one waiting turn.
+			for turn, raw := range raws {
+				if raw > 2 {
+					t.Errorf("turn %d left %d events raw, want at most 2: compaction stopped (raw per turn %v)", turn+1, raw, raws)
+					break
+				}
+			}
+		})
+	}
+}
+
 // TestSlidingWindowMovesPastEventsTiedAcrossBranches pins, through
 // Runner.Run, that two events of one invocation on different branches at the
 // same instant neither cost a summarizer call per pass nor stop later turns
@@ -328,6 +397,14 @@ func TestSlidingWindowMovesPastEventsTiedAcrossBranches(t *testing.T) {
 				if raw != 2 {
 					t.Errorf("turn %d left %d events raw, want only the 2 tied events", turn, raw)
 				}
+			}
+			// The first summary holds the seeded question alone: neither tied
+			// event is offered to a window.
+			summarizer.mu.Lock()
+			first := summarizer.windows[0]
+			summarizer.mu.Unlock()
+			if !slices.Equal(first, []string{"user"}) {
+				t.Errorf("first summary covered events by %v, want only the seeded question [user]", first)
 			}
 		})
 	}

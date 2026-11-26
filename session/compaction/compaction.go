@@ -173,8 +173,9 @@ type Config struct {
 	//
 	// Events of one invocation that share a timestamp, at microsecond
 	// precision, across scopes cannot be covered by a scoped summary, so they
-	// and any tool call or response paired with them stay in the prompt
-	// uncompacted.
+	// stay in the prompt uncompacted. So do the tool calls and responses
+	// paired with them and the events sharing those partners' timestamps, and
+	// in turn the partners of those, so a tool exchange is never split.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
@@ -1120,6 +1121,18 @@ func onScope(ev *session.Event, branch, isolation string) *session.Event {
 	return ev
 }
 
+// withRequests makes ev request a tool confirmation and credentials for the
+// given call IDs; an empty ID requests nothing of that kind.
+func withRequests(ev *session.Event, confirmation, auth string) *session.Event {
+	if confirmation != "" {
+		ev.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{confirmation: {}}
+	}
+	if auth != "" {
+		ev.Actions.RequestedAuthConfigs = map[string]toolauth.Config{auth: {}}
+	}
+	return ev
+}
+
 // compactPasses runs selection and stores a summary of what it chose, up to
 // passes times or until it chooses nothing, the way the runner's catch-up loop
 // does at the end of one turn. It returns the windows chosen and the events
@@ -1455,6 +1468,103 @@ func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 			interval:   2,
 			wantChosen: [][]string{{"q1"}, {"q2", "r2"}, {"q3", "r3"}},
 			wantRaw:    []string{"pend", "n1", "a1"},
+		},
+		{
+			// r0 is kept out as c0's partner, so x0, which shares its instant
+			// and so its holes, has to be kept out with it, or a summary of
+			// x0 names r0 and excludes itself on every pass.
+			name: "event at a partner's instant",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "c1"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "inv0", 3, "c1"),
+				modelTextEvent("x0", "inv0", 3, "x0"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"c0", "n0", "r0", "x0"},
+		},
+		{
+			name: "tied confirmation request keeps its response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				withRequests(modelTextEvent("ask", "inv0", 2, "ask"), "c1", ""),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "inv0", 3, "c1"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"ask", "n0", "r0"},
+		},
+		{
+			name: "tied auth request keeps its response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				withRequests(modelTextEvent("ask", "inv0", 2, "ask"), "", "c1"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "inv0", 3, "c1"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"ask", "n0", "r0"},
+		},
+		{
+			name: "response with no invocation ID keeps its tied call",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "c1"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "", 3, "c1"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("r1", "inv1", 6, "r1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "r1"}},
+			wantRaw:    []string{"c0", "n0", "r0"},
+		},
+		{
+			// Holes of events with no invocation ID are keyed by "" and the
+			// timestamp, so these tie like any others. Offered behind the
+			// pending call, e1 went into every window and excluded itself.
+			name: "events with no invocation ID tied behind a pending call",
+			events: []*session.Event{
+				callEvent("pend", "inv0", 1, "c-pending"),
+				textEvent("e1", "", 2, "e1"),
+				onScope(modelTextEvent("e2", "", 2, "e2"), "fan.node_a", ""),
+				textEvent("q1", "inv1", 3, "q1"),
+				modelTextEvent("r1", "inv1", 4, "r1"),
+				textEvent("q2", "inv2", 5, "q2"),
+				modelTextEvent("r2", "inv2", 6, "r2"),
+			},
+			interval:   2,
+			wantChosen: [][]string{{"q1", "r1"}, {"q2", "r2"}},
+			wantRaw:    []string{"pend", "e1", "e2"},
+		},
+		{
+			// The model reused call ID x in a later turn. Only the exchange
+			// paired with the tied call stays raw.
+			name: "reused call ID",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "x"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("r0", "inv0", 3, "x"),
+				textEvent("q1", "inv1", 4, "q1"),
+				callEvent("c1", "inv1", 5, "x"),
+				responseEvent("r1", "inv1", 6, "x"),
+				modelTextEvent("a1", "inv1", 7, "a1"),
+				textEvent("q2", "inv2", 8, "q2"),
+				modelTextEvent("a2", "inv2", 9, "a2"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "c1", "r1", "a1"}, {"q2", "a2"}},
+			wantRaw:    []string{"c0", "n0", "r0"},
 		},
 	}
 	for _, tt := range tests {
