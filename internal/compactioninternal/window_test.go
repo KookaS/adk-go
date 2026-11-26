@@ -1141,3 +1141,51 @@ func TestSlidingWindowOffersAnEventAnotherScopesRecordCovers(t *testing.T) {
 		t.Errorf("window (-want +got):\n%s\nx is raw in task-b's prompt, so the sliding window must offer it", diff)
 	}
 }
+
+// TestSlidingWindowJudgesCoverageAmongTheEventsOwnRecords pins that selection
+// reads an event as covered only by the records its own branch and isolation
+// scope apply, which are the records its prompt applies.
+func TestSlidingWindowJudgesCoverageAmongTheEventsOwnRecords(t *testing.T) {
+	t.Parallel()
+
+	on := func(ev *session.Event, branch string) *session.Event {
+		ev.Branch = branch
+		return ev
+	}
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			// SB has SA's range. Read across the session it displaces SA, its
+			// holes leave a1 and a2 uncovered, and the window re-summarizes what
+			// root.A's prompt already shows summarized.
+			name:   "sibling branch record with the same range",
+			events: siblingRecordEvents(),
+			want:   []string{"a3", "a4"},
+		},
+		{
+			// X covers a1 and a2 for the child branch only. root.A's prompt
+			// shows them raw, so root.A has to be able to compact them.
+			name: "child branch record",
+			events: []*session.Event{
+				on(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+				on(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+				on(compactionEvent("X", 3, 1, 2, "child summary"), "root.A.x"),
+				on(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+				on(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+			},
+			want: []string{"a1", "a2"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if diff := cmp.Diff(tc.want, ids(selectSlidingWindow(tc.events, 1, 0))); diff != "" {
+				t.Errorf("window (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

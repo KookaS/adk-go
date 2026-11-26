@@ -262,7 +262,7 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 	// even when the cut does not reach the end of a turn.
 	var order []string
 	isNew := make(map[string]bool)
-	cover := newCoverIndex(events)
+	cover := newOwnScopeCover(events)
 	for i, ev := range events {
 		if hasCompaction(ev) || ev.InvocationID == "" {
 			continue
@@ -411,6 +411,35 @@ func trimToOneScope(window []*session.Event) []*session.Event {
 		}
 	}
 	return window
+}
+
+// ownScopeCover answers whether an event is covered among the records its own
+// branch and isolation scope can see, which are the records the prompt showing
+// it applies.
+//
+// Read across the session instead, a sibling branch's record with the same
+// range as the event's own could displace it as a correction, and its holes
+// would leave the event uncovered, and the window offered it again although its
+// prompt already shows it summarized. A child branch's record would cover an
+// event its parent's prompt shows raw, and the parent never compacted it.
+type ownScopeCover struct {
+	events []*session.Event
+	byKey  map[TurnScope]coverIndex
+}
+
+func newOwnScopeCover(events []*session.Event) *ownScopeCover {
+	return &ownScopeCover{events: events, byKey: make(map[TurnScope]coverIndex)}
+}
+
+// coversAfter is coverIndex.coversAfter among the records ev's scope can see.
+func (c *ownScopeCover) coversAfter(i int, ev *session.Event) bool {
+	scope := TurnScope{Branch: ev.Branch, IsolationScope: ev.IsolationScope}
+	idx, ok := c.byKey[scope]
+	if !ok {
+		idx = newCoverIndexIn(recordsIn(c.events, scope.visible))
+		c.byKey[scope] = idx
+	}
+	return idx.coversAfter(i, ev)
 }
 
 // skipBlockedHead handles a window whose very first events hold a function call
