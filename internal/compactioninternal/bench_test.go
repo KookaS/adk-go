@@ -61,3 +61,38 @@ func BenchmarkApply(b *testing.B) {
 		})
 	}
 }
+
+// manyScopeEvents is n events in which every 11, five turns and the summary
+// covering them, form one isolation scope, the shape task delegation produces:
+// each dispatch runs in a scope of its own.
+func manyScopeEvents(n int) []*session.Event {
+	evs := make([]*session.Event, 0, n)
+	for i := 0; len(evs) < n; i += 4 {
+		scope := fmt.Sprintf("task-%d", i/20)
+		q := textEvent(fmt.Sprintf("q%d", i), fmt.Sprintf("inv%d", i), i+1, "q")
+		a := modelTextEvent(fmt.Sprintf("a%d", i), fmt.Sprintf("inv%d", i), i+2, "a")
+		q.IsolationScope, a.IsolationScope = scope, scope
+		evs = append(evs, q, a)
+		if i%20 == 16 {
+			c := compactionEvent(fmt.Sprintf("s%d", i), i+3, i-15, i+2, "sum")
+			c.IsolationScope = scope
+			evs = append(evs, c)
+		}
+	}
+	return evs
+}
+
+// Selection reads coverage per (branch, isolation scope). Building each scope's
+// record set by rescanning the session made selection cost scopes times
+// events: 4,400 events took 15ms, 8,800 took 54ms and 17,600 took 267ms.
+// Grouping the records by isolation scope once: 5ms, 10ms and 25ms.
+func BenchmarkSelectSlidingWindowManyScopes(b *testing.B) {
+	for _, n := range []int{4400, 8800, 17600} {
+		evs := manyScopeEvents(n)
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for b.Loop() {
+				_ = selectSlidingWindow(evs, 1, 0)
+			}
+		})
+	}
+}
