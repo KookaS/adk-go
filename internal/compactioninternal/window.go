@@ -464,6 +464,13 @@ func withFoldedChain(events, window []*session.Event, budget int) []*session.Eve
 	}
 
 	seeds := rollingSeeds(events, raw, scope, turn)
+	// Nothing to roll up, because every summary in scope is left out: the
+	// window stays whole, overlap included, as it does when the chain is under
+	// budget. Returning raw would drop the overlapped events with no seed
+	// standing in for them in the summarizer's input.
+	if len(seeds) == 0 {
+		return window
+	}
 	contents := make([]*genai.Content, 0, len(seeds))
 	for _, seed := range seeds {
 		contents = append(contents, seed.LLMResponse.Content)
