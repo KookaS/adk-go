@@ -1917,6 +1917,90 @@ func TestSlidingWindowKeepsEachExchangeWhole(t *testing.T) {
 			wantRaw:    []string{"cO", "c1", "n1", "r1"},
 		},
 		{
+			// c is already summarized, so r on another scope is not kept raw:
+			// recovery restores only long-running calls, and a raw answer
+			// with no call is dropped from the prompt.
+			name: "response on another scope to an already summarized call",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("c", "inv0", 2, "req_1"), "a@1", ""),
+				onScope(compactionEvent("s0", 3, 2, 2, "summary of c"), "a@1", ""),
+				responseEvent("r", "inv1", 4, "req_1"),
+				modelTextEvent("a1", "inv1", 5, "a1"),
+				textEvent("q2", "inv2", 6, "q2"),
+				modelTextEvent("a2", "inv2", 7, "a2"),
+			},
+			wantChosen: [][]string{{"q0"}, {"r", "a1"}, {"q2", "a2"}},
+		},
+		{
+			// cO is carried into c1's group and stays linked, through the
+			// group that closed, to the surplus rX, though c1 and r1 are
+			// already summarized.
+			name: "surplus response after a group that carried a tied call",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cO", "inv0", 2, "call_0"),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				textEvent("q1", "inv1", 3, "q1"),
+				callEvent("c1", "inv1", 4, "call_0"),
+				responseEvent("r1", "inv1", 5, "call_0"),
+				compactionEvent("s1", 6, 4, 5, "summary of c1 and r1"),
+				responseEvent("rX", "inv1", 7, "call_0"),
+				modelTextEvent("a1", "inv1", 8, "a1"),
+				textEvent("q2", "inv2", 9, "q2"),
+				modelTextEvent("a2", "inv2", 10, "a2"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "a1"}, {"q2", "a2"}},
+			wantRaw:    []string{"cO", "nX", "rX"},
+		},
+		{
+			// Only a long-running call waits for a later result. cA is not
+			// one, so the surplus rX links to c2's group alone.
+			name: "surplus response after a later group, earlier tied call not long-running",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cA", "inv0", 2, "call_0"),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				responseEvent("pA", "inv0", 3, "call_0"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				callEvent("c2", "inv1", 6, "call_0"),
+				responseEvent("r2", "inv1", 7, "call_0"),
+				modelTextEvent("a1", "inv1", 8, "a1"),
+				responseEvent("rX", "inv2", 9, "call_0"),
+				modelTextEvent("a2", "inv2", 10, "a2"),
+				textEvent("q3", "inv3", 11, "q3"),
+				modelTextEvent("a3", "inv3", 12, "a3"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "c2", "r2", "a1"}, {"rX", "a2"}, {"q3", "a3"}},
+			wantRaw:    []string{"cA", "nX", "pA"},
+		},
+		{
+			// r, the final result, consumes c's wait. The documented
+			// approximation then links the later surplus rY to c2's group
+			// alone.
+			name: "second surplus response after a long-running call's result",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				longRunning(callEvent("c", "inv0", 2, "call_0")),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				responseEvent("p", "inv0", 3, "call_0"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				responseEvent("r", "inv1", 5, "call_0"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+				textEvent("q2", "inv2", 7, "q2"),
+				callEvent("c2", "inv2", 8, "call_0"),
+				responseEvent("r2", "inv2", 9, "call_0"),
+				modelTextEvent("a2", "inv2", 10, "a2"),
+				responseEvent("rY", "inv3", 11, "call_0"),
+				modelTextEvent("a3", "inv3", 12, "a3"),
+				textEvent("q4", "inv4", 13, "q4"),
+				modelTextEvent("a4", "inv4", 14, "a4"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"a1"}, {"q2", "c2", "r2", "a2"}, {"rY", "a3"}, {"q4", "a4"}},
+			wantRaw:    []string{"c", "nX", "p", "r"},
+		},
+		{
 			// The documented exception: no response can be matched to a call
 			// with no ID, so its response is summarized while it stays raw.
 			name: "tied call with no ID",

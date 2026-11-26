@@ -31,11 +31,13 @@ import (
 // Each surviving compaction event is replaced by a model-authored event holding
 // its summary content, positioned at the compaction's end timestamp. Raw events
 // falling inside a surviving range are dropped. A compaction whose range
-// another compaction fully contains is discarded along with its summary, so
-// re-summarized ranges do not appear twice. An identical range is contained
-// only by a later compaction of the same branch and isolation scope; records
-// of different scopes over one range summarize different events and both
-// stand, unless the later one covers everything the earlier one covers.
+// another compaction contains is discarded along with its summary, so
+// re-summarized ranges do not appear twice. Only a later compaction contains
+// an earlier one: one whose range contains the earlier range with no hole the
+// earlier lacks, whatever the scope, or one over an identical range of the
+// same branch and isolation scope. Records of different scopes over one range
+// summarize different events, so both stand unless the later one covers
+// everything the earlier one covers.
 //
 // Finally, function calls that a summary swallowed but whose responses arrived
 // later are restored, so call and response stay paired.

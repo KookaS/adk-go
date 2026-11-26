@@ -174,14 +174,22 @@ type Config struct {
 	// Events of one invocation that share a timestamp, at microsecond
 	// precision, across scopes cannot be covered by a scoped summary, and
 	// neither can a function call and its response on different scopes, so
-	// they stay in the prompt uncompacted. A tool exchange, a call together
-	// with every response sharing its ID that may answer it, keeps all of its
-	// events not yet compacted raw when any of them has to stay raw, along
-	// with the events sharing those events' timestamps, and so on in turn. A
-	// function call with no ID is the exception: no response can be matched
-	// to it, so its response may be summarized while it stays raw. Parallel
-	// branches that reuse a call ID while it is open keep their exchanges
-	// raw, since which call each response answers cannot be told.
+	// they stay in the prompt uncompacted. Compaction links each function
+	// response to the calls of its ID that it may answer, and a call or
+	// response not yet compacted stays raw with any linked one that has to,
+	// along with the events sharing those events' timestamps, and so on in
+	// turn. The links approximate pairing by ID: a response is linked to every
+	// call of its ID since the count of unanswered ones was last zero, a call
+	// from another invocation while the ID is open starts a new group, and a
+	// response with no call open is linked to the group that last closed and
+	// to long-running calls still waiting for their final result. An exchange
+	// can therefore still be split: a function call with no ID is linked to
+	// nothing, and a long-running call's final result arriving after a later
+	// reuse of its ID may be summarized while the call stays raw. Linking too
+	// much keeps more raw: parallel branches that reuse a call ID while it is
+	// open keep their exchanges raw, and so do the later exchanges of an ID in
+	// the same invocation as an unanswered call of that ID that has to stay
+	// raw.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

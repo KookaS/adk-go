@@ -611,6 +611,32 @@ func TestSlidingWindowKeepsTiedExchangesWhole(t *testing.T) {
 			wantRaw: 4,
 		},
 		{
+			// The node's exchange is already summarized when a second answer
+			// to its call arrives on branch "". Keeping r raw left an answer
+			// with no call, which prompt assembly drops, and no summary held
+			// it either.
+			name: "response on another scope to an already summarized call",
+			seed: func() []*session.Event {
+				summary := seededEvent("s0", "e-compaction-0", "user", "wf@1", sec(5))
+				summary.Content = nil
+				summary.Actions.Compaction = &session.EventCompaction{
+					StartTimestamp:   sec(2),
+					EndTimestamp:     sec(4),
+					CompactedContent: genai.NewContentFromText("summary of the node's exchange", genai.RoleModel),
+				}
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("c", "inv0", "node", "wf@1", sec(2)), "t_1"),
+					response(seededEvent("p", "inv0", "node", "wf@1", sec(3)), "t_1"),
+					seededEvent("a0", "inv0", "node", "wf@1", sec(4)),
+					summary,
+					response(seededEvent("r", "inv1", "user", "", sec(6)), "t_1"),
+					seededEvent("a1", "inv1", "assistant", "", sec(7)),
+				}
+			},
+			wantRaw: 0,
+		},
+		{
 			// The documented exception: no response can be matched to a call
 			// with no ID, so the response is summarized and only the call and
 			// the event tied with it stay raw.

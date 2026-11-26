@@ -472,31 +472,43 @@ func UncoveredEvents(sess session.Session) int {
 //
 // An event is stuck when no scoped summary can cover it: it shares its
 // invocation and microsecond with an event of another branch or isolation
-// scope (a tie), or it is a call or response whose partner sits on another
-// scope, which no single scoped summary can hold together. The invariant on top
-// of that is: an exchange, a call with ID together with every response that
-// can answer it, is either entirely raw or entirely eligible. When any of its
-// uncovered members is stuck, every uncovered member is, and so is every
-// uncovered event sharing a stuck event's instant, since a summary naming the
-// stuck one as a hole would exclude those too. The rule applies again to what
-// that adds, until the set stops growing. Events with no invocation ID take
-// part like any other.
+// scope (a tie), or it is an uncovered call whose response sits on another
+// scope, which no single scoped summary can hold together. Stuck spreads
+// along links between calls and responses: every uncovered partner of a
+// stuck event is stuck, and so is every uncovered event sharing a stuck
+// event's instant, since a summary naming the stuck one as a hole would
+// exclude those too. The rule applies again to what that adds, until the set
+// stops growing. A covered event is already summarized and passes nothing
+// on. Events with no invocation ID take part like any other.
 //
-// Which responses can answer a call is approximated by its ID alone, in any
-// scope, erring toward linking too much, which only keeps more raw. A
-// response is linked to every call of its ID opened since the count of
-// unanswered calls of that ID was last zero, including those another
-// response already answered, since nothing tells which call each response
-// answers when an ID is reused while open. With none open it is linked to
-// the whole group that last closed, and to any long-running call still
-// waiting for its final result, because a long-running tool answers once with
-// a placeholder and again with the result, possibly after another turn
-// reused the ID.
+// Which response answers which call is approximated by the ID alone, in any
+// scope, per group: the calls of an ID since the count of its unanswered
+// calls was last zero. A response is linked to every call of the open group,
+// including those another response already answered, since nothing tells
+// which call each response answers when an ID is reused while open, and to
+// the calls carried into the group. A call from another invocation while the
+// ID is open starts a new group and carries the old group's calls into it,
+// so one call an interrupted run left unanswered does not fold every later
+// reuse of its ID into one exchange. With no group open, a surplus response
+// is linked to the calls of the group that last closed, carried ones
+// included, and to the long-running calls of earlier groups still waiting
+// for their final result, since a long-running tool answers once with a
+// placeholder and again with the result, possibly after another turn reused
+// the ID. The first surplus response consumes the waiting calls.
 //
-// The one exception is a call with no ID: no response can be matched to it,
-// so its response may be summarized while it stays raw. The cost of erring
-// toward raw is that parallel branches reusing an open ID are linked across
-// scopes, so their exchanges stay raw even when nothing is tied.
+// So an exchange is kept raw whole only as far as these links reach. A call
+// with no ID is linked to nothing, so its response may be summarized while
+// it stays raw. A long-running call whose final result arrives outside the
+// links may stay raw while that result is summarized: when the result
+// arrives while another call has its ID open, when the call was carried into
+// a group rather than opened in it, when an earlier surplus response already
+// consumed the waiting calls, and when a newer group of its ID has closed
+// since. Each needs a call ID reused while the long-running call waits.
+//
+// Linking too much only keeps more raw. Parallel branches reusing an open ID
+// are linked across scopes, so their exchanges stay raw even when nothing is
+// tied, and one unanswered tied call keeps every later exchange of its ID in
+// the same invocation raw with it, until another invocation reuses the ID.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -529,15 +541,16 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	// Exchanges are grouped per ID as the events go by. group holds the calls
 	// since the count of unanswered ones, open, was last zero; a response is
 	// linked to the whole group, then lowers the count. When the count
-	// reaches zero the group is closed, and a surplus response is linked to
-	// the last closed group and to the long-running calls still waiting.
-	// Responses are applied before an event's own obligations.
+	// reaches zero the group is closed: closed keeps every call its last
+	// response was linked to, and the group's own long-running calls join
+	// waiting. A surplus response is linked to closed and to waiting, and
+	// consumes waiting. Responses are applied before an event's own
+	// obligations.
 	//
-	// A call from another invocation while the ID is open starts a new group,
-	// carrying the old one's calls to the next response only. Otherwise one
-	// call an interrupted run left unanswered would keep the count above zero
-	// for the rest of the session and fold every later reuse of its ID into
-	// one exchange.
+	// A call from another invocation while the ID is open starts a new group.
+	// The old group's calls are linked to the next response and, through
+	// closed, to surplus responses after the new group closes, until a later
+	// group of the ID closes.
 	//
 	// Keyed by the bare ID, not by scope: a graph workflow's function
 	// response reaches the root on branch "", away from its call.
@@ -614,15 +627,16 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 			queue = append(queue, k)
 		}
 	}
-	// Each uncovered end of a cross-scope link, even when the other end is
+	// The uncovered call of a cross-scope link, even when its response is
 	// already summarized: a call whose response sits on another scope never
 	// enters a self-contained run of its own scope, so left eligible it would
-	// stay uncovered and pin every later window.
+	// stay uncovered and pin every later window. Its responses follow it in
+	// through partners. A response whose call is summarized is not seeded:
+	// recovery restores only long-running calls, so kept raw it would be an
+	// answer with no call, which prompt assembly drops.
 	for _, l := range crossScope {
-		for _, ev := range []*session.Event{l.call, l.resp} {
-			if isUncovered[ev] {
-				queue = append(queue, instantOf(ev))
-			}
+		if isUncovered[l.call] {
+			queue = append(queue, instantOf(l.call))
 		}
 	}
 	done := make(map[instant]bool)
