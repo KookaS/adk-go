@@ -1671,10 +1671,11 @@ func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 	}
 }
 
-// TestSlidingWindowKeepsEachExchangeWhole pins the pairing invariant of
-// uncoverableEvents: a call with ID and every response that can answer it are
-// either all raw or all eligible, and one stuck member, by a tie or by its
-// partner sitting on another scope, keeps the whole exchange raw.
+// TestSlidingWindowKeepsEachExchangeWhole pins how uncoverableEvents links
+// calls and responses by ID: a linked exchange with a stuck member, by a tie
+// or by a partner on another scope, stays raw as far as the links reach. The
+// links approximate pairing, so some rows pin a known split rather than a
+// whole exchange.
 //
 // Each earlier rule split some shape that a later one was written for, so
 // every shape seen so far has a row here.
@@ -1952,6 +1953,31 @@ func TestSlidingWindowKeepsEachExchangeWhole(t *testing.T) {
 			},
 			wantChosen: [][]string{{"q0"}, {"q1", "a1"}, {"q2", "a2"}},
 			wantRaw:    []string{"cO", "nX", "rX"},
+		},
+		{
+			// cO is carried to r1 alone. r2 closes c1's group without it, so
+			// the surplus rX is not linked to cO and is summarized while cO
+			// stays raw: a known split, reachable only with a summary written
+			// elsewhere, since otherwise the links through r1 keep c1, c2, r2
+			// and rX raw too.
+			name: "surplus response after a two-call group that carried a tied call",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cO", "inv0", 2, "call_0"),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				textEvent("q1", "inv1", 3, "q1"),
+				callEvent("c1", "inv1", 4, "call_0"),
+				callEvent("c2", "inv1", 5, "call_0"),
+				responseEvent("r1", "inv1", 6, "call_0"),
+				responseEvent("r2", "inv1", 7, "call_0"),
+				compactionEvent("s1", 8, 4, 7, "summary of c1..r2"),
+				responseEvent("rX", "inv1", 9, "call_0"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+				textEvent("q2", "inv2", 11, "q2"),
+				modelTextEvent("a2", "inv2", 12, "a2"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "rX", "a1"}, {"q2", "a2"}},
+			wantRaw:    []string{"cO", "nX"},
 		},
 		{
 			// Only a long-running call waits for a later result. cA is not

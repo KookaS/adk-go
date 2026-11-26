@@ -173,23 +173,27 @@ type Config struct {
 	//
 	// Events of one invocation that share a timestamp, at microsecond
 	// precision, across scopes cannot be covered by a scoped summary, and
-	// neither can a function call and its response on different scopes, so
-	// they stay in the prompt uncompacted. Compaction links each function
-	// response to the calls of its ID that it may answer, and a call or
-	// response not yet compacted stays raw with any linked one that has to,
-	// along with the events sharing those events' timestamps, and so on in
-	// turn. The links approximate pairing by ID: a response is linked to every
-	// call of its ID since the count of unanswered ones was last zero, a call
-	// from another invocation while the ID is open starts a new group, and a
-	// response with no call open is linked to the group that last closed and
-	// to long-running calls still waiting for their final result. An exchange
-	// can therefore still be split: a function call with no ID is linked to
-	// nothing, and a long-running call's final result arriving after a later
-	// reuse of its ID may be summarized while the call stays raw. Linking too
-	// much keeps more raw: parallel branches that reuse a call ID while it is
-	// open keep their exchanges raw, and so do the later exchanges of an ID in
-	// the same invocation as an unanswered call of that ID that has to stay
-	// raw.
+	// neither can an uncompacted function call and its response on different
+	// scopes, so they stay in the prompt uncompacted. Compaction also keeps a
+	// tool exchange together where it can: it links each function response to
+	// the calls of its ID that are open, or were carried into its group, when
+	// the response arrives. When an event not yet compacted has to stay raw,
+	// the linked events not yet compacted stay raw with it, along with the
+	// events of the same invocation sharing their timestamps, and so on in
+	// turn.
+	//
+	// The links approximate pairing by call ID, so part of an exchange can
+	// still be summarized while the rest stays raw. Known cases, which are
+	// examples rather than a complete list: a function call with no ID, a call
+	// whose response arrives after its ID was reused, and a long-running
+	// call's final result after some reuses of its ID. The links can also
+	// reach too far, which keeps more raw: parallel branches that reuse a call
+	// ID while it is open keep their exchanges raw, and an unanswered call
+	// that has to stay raw keeps raw the later exchanges of its ID in the same
+	// invocation and the first exchange of the next invocation to reuse the
+	// ID. One case loses an event: a later response to a call that is already
+	// compacted and not long-running, sharing its timestamp with another
+	// scope's event, stays raw with no call, and prompt assembly drops it.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

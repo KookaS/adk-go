@@ -474,41 +474,32 @@ func UncoveredEvents(sess session.Session) int {
 // invocation and microsecond with an event of another branch or isolation
 // scope (a tie), or it is an uncovered call whose response sits on another
 // scope, which no single scoped summary can hold together. Stuck spreads
-// along links between calls and responses: every uncovered partner of a
+// along links between calls and responses: every uncovered event linked to a
 // stuck event is stuck, and so is every uncovered event sharing a stuck
 // event's instant, since a summary naming the stuck one as a hole would
 // exclude those too. The rule applies again to what that adds, until the set
 // stops growing. A covered event is already summarized and passes nothing
 // on. Events with no invocation ID take part like any other.
 //
-// Which response answers which call is approximated by the ID alone, in any
-// scope, per group: the calls of an ID since the count of its unanswered
-// calls was last zero. A response is linked to every call of the open group,
-// including those another response already answered, since nothing tells
-// which call each response answers when an ID is reused while open, and to
-// the calls carried into the group. A call from another invocation while the
-// ID is open starts a new group and carries the old group's calls into it,
-// so one call an interrupted run left unanswered does not fold every later
-// reuse of its ID into one exchange. With no group open, a surplus response
-// is linked to the calls of the group that last closed, carried ones
-// included, and to the long-running calls of earlier groups still waiting
-// for their final result, since a long-running tool answers once with a
-// placeholder and again with the result, possibly after another turn reused
-// the ID. The first surplus response consumes the waiting calls.
+// No event records which call a response answers, so the links approximate
+// it from the call ID alone, in any scope: a response is linked to the calls
+// of its ID that are open when it arrives, or that were carried into its
+// group. The comments in the body give the grouping. A linked exchange with
+// a stuck member stays raw whole, but only as far as the links reach, so the
+// approximation can still leave part of an exchange raw while the rest is
+// summarized. Known cases include a call with no ID, which is linked to
+// nothing; a call whose answer arrives after its ID was reused; and a
+// long-running call's final result when the ID was reused while the call
+// waited and the reuse, together with carrying or an earlier surplus
+// response, takes the call out of the result's links. These are examples,
+// not a complete list.
 //
-// So an exchange is kept raw whole only as far as these links reach. A call
-// with no ID is linked to nothing, so its response may be summarized while
-// it stays raw. A long-running call whose final result arrives outside the
-// links may stay raw while that result is summarized: when the result
-// arrives while another call has its ID open, when the call was carried into
-// a group rather than opened in it, when an earlier surplus response already
-// consumed the waiting calls, and when a newer group of its ID has closed
-// since. Each needs a call ID reused while the long-running call waits.
-//
-// Linking too much only keeps more raw. Parallel branches reusing an open ID
-// are linked across scopes, so their exchanges stay raw even when nothing is
-// tied, and one unanswered tied call keeps every later exchange of its ID in
-// the same invocation raw with it, until another invocation reuses the ID.
+// Linking too much keeps more raw than needed. Parallel branches reusing an
+// open ID are linked across scopes, so their exchanges stay raw even when
+// nothing is tied. One unanswered tied call keeps every later exchange of its
+// ID in the same invocation raw with it, and the first exchange of the
+// invocation that next reuses the ID, whose first response the call is
+// carried to.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -520,12 +511,15 @@ func UncoveredEvents(sess session.Session) int {
 // events within the same one. The other scope's event counts even when a
 // summary already covers it, because the new summary still names it.
 //
-// These events are kept out of every window and stay raw, which is visible
-// rather than lost. Keeping a tied call out while its response was summarized
-// left the call raw with its answer gone, and prompt assembly then drops an
-// unanswered call, so the pair vanished from the prompt; the partner is kept
-// out with it. Adding the branch to a hole reference would let them be
-// covered, and needs a change to session.EventRef.
+// These events are kept out of every window and stay raw. Keeping a tied call
+// out while its response was summarized left the call raw with its answer
+// gone, and prompt assembly then drops an unanswered call, so the pair
+// vanished from the prompt; the partner is kept out with it. One loss
+// remains: a later response to a call that is already summarized and not
+// long-running, tied with another scope's event, stays raw with no call, and
+// prompt assembly drops it, so it is in neither the prompt nor a summary.
+// Adding the branch to a hole reference would let tied events be covered,
+// and needs a change to session.EventRef.
 func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.Event]bool {
 	type instant struct {
 		invocation string
@@ -547,10 +541,10 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	// consumes waiting. Responses are applied before an event's own
 	// obligations.
 	//
-	// A call from another invocation while the ID is open starts a new group.
-	// The old group's calls are linked to the next response and, through
-	// closed, to surplus responses after the new group closes, until a later
-	// group of the ID closes.
+	// A call from another invocation while the ID is open starts a new group
+	// and carries the old group's calls. They are linked to the next response
+	// of the ID only, and reach closed only when that response closes the new
+	// group.
 	//
 	// Keyed by the bare ID, not by scope: a graph workflow's function
 	// response reaches the root on branch "", away from its call.
@@ -628,9 +622,9 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 		}
 	}
 	// The uncovered call of a cross-scope link, even when its response is
-	// already summarized: a call whose response sits on another scope never
-	// enters a self-contained run of its own scope, so left eligible it would
-	// stay uncovered and pin every later window. Its responses follow it in
+	// already summarized: no scoped summary holds a call together with a
+	// response on another scope, so left eligible the call could stay
+	// uncovered and pin every later window. Its responses follow it in
 	// through partners. A response whose call is summarized is not seeded:
 	// recovery restores only long-running calls, so kept raw it would be an
 	// answer with no call, which prompt assembly drops.
