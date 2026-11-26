@@ -944,6 +944,31 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 			wantWindow: []string{"u1", "u2", "m1"},
 		},
 		{
+			// inv2 sits inside the refused window [c e d], so nothing follows
+			// it and the next invocation may still enlarge it.
+			name: "a refused window the newest invocation sits inside waits",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
+				textEvent("c", "inv1", 3, "q1"), textEvent("e", "inv2", 4, "q2"),
+				modelTextEvent("d", "inv1", 5, "a1"),
+			},
+		},
+		{
+			// inv3 enlarges the window that waited.
+			name: "a refused window the newest invocation sat inside is enlarged by the next one",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 40)),
+				textEvent("c", "inv1", 3, "q1"), textEvent("e", "inv2", 4, "q2"),
+				modelTextEvent("d", "inv1", 5, "a1"),
+				textEvent("f", "inv3", 6, strings.Repeat("q", 60)), modelTextEvent("g", "inv3", 7, "a3"),
+			},
+			wantWindow: []string{"c", "e", "d", "f", "g"},
+		},
+		{
 			// [u1] is refused and inv2 does not enlarge it, but inv3 answers c1
 			// and gives a window that does. That one is refused too, and can
 			// still grow, so neither is summarized.

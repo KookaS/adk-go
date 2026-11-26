@@ -173,12 +173,18 @@ type Config struct {
 	// growing the prompt. A summarizer whose summaries grow with their input
 	// can still grow it. A skipped window that extending cannot enlarge, for
 	// any reason, is summarized as it is: at once when extending it is cut
-	// short at a change of branch or isolation scope, and otherwise once an
-	// invocation later than the one that opened what stops it, such as an
-	// unanswered tool call, has completed without enlarging it. A turn that
+	// short at a change of branch or isolation scope, and otherwise once
+	// extending it to a later invocation fails to enlarge it and the event
+	// right after it, such as an unanswered tool call, belongs to an
+	// invocation first seen before that later one. Only that event is looked
+	// at, so a window is also summarized without waiting when the event after
+	// it is not what stops it: an earlier call followed by an auth request on
+	// its response, an event sharing a timestamp with the one that stops it,
+	// an event with no invocation ID, or a call opened by a resumed
+	// invocation, which keeps the position it was first seen at. A turn that
 	// resumes a paused invocation keeps that invocation's ID and does not
-	// count, so in a session driven only by resumes the window waits until a
-	// turn with a new invocation arrives. The first summary in a branch and
+	// count as later, so in a session driven only by resumes the window waits
+	// until a turn with a new invocation arrives. The first summary in a branch and
 	// isolation scope has nothing to be compared with and is always written.
 	CompactionInterval int
 
