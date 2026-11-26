@@ -109,7 +109,11 @@ func main() {
 			// the model's context window. Uncomment this to put a ceiling on
 			// them: once they hold more than about 2,000 tokens, the next
 			// compaction rolls them up into one summary along with the new
-			// turns, at the cost of recompressing what they said.
+			// turns, at the cost of recompressing what they said. The default
+			// summarizer receives the summaries it rolls up whole, about 8,000
+			// characters at this budget, well within its 200,000-character
+			// transcript limit; the MaxSummaryTokens doc says what a larger
+			// budget has to fit.
 			//
 			//	MaxSummaryTokens: 2_000,
 
