@@ -150,22 +150,33 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 // in stream order: usable, not inverted, not subsumed, with corrections of the
 // same range folded in.
 func survivingRecords(events []*session.Event) []keptRange {
-	return survivingRecordsIn(events, func(*session.Event) bool { return true })
+	return survivingRecordsIn(events, recordsIn(events, func(*session.Event) bool { return true }))
 }
 
-// survivingRecordsIn is survivingRecords judged only among the records keep
-// admits, so subsumption and corrections are decided among the records one
-// prompt applies rather than across the whole session.
-func survivingRecordsIn(events []*session.Event, keep func(*session.Event) bool) []keptRange {
-	var recAt []int
-	var recs []*session.Event
+// recordSet is the compaction records one prompt applies, in stream order:
+// recs[k] is events[at[k]].
+type recordSet struct {
+	at   []int
+	recs []*session.Event
+}
+
+// recordsIn returns the compaction records in events that keep admits.
+func recordsIn(events []*session.Event, keep func(*session.Event) bool) recordSet {
+	var set recordSet
 	for j, ev := range events {
 		if hasCompaction(ev) && keep(ev) {
-			recAt = append(recAt, j)
-			recs = append(recs, ev)
+			set.at = append(set.at, j)
+			set.recs = append(set.recs, ev)
 		}
 	}
+	return set
+}
 
+// survivingRecordsIn is survivingRecords judged only among the records in set,
+// so subsumption and corrections are decided among the records one prompt
+// applies rather than across the whole session.
+func survivingRecordsIn(events []*session.Event, set recordSet) []keptRange {
+	recAt, recs := set.at, set.recs
 	var kept []keptRange
 	for k, ev := range recs {
 		i := recAt[k]
@@ -488,6 +499,11 @@ type coverIndex struct {
 }
 
 func newCoverIndex(events []*session.Event) coverIndex {
+	return newCoverIndexIn(recordsIn(events, func(*session.Event) bool { return true }))
+}
+
+// newCoverIndexIn is newCoverIndex over the records in set only.
+func newCoverIndexIn(set recordSet) coverIndex {
 	// The records are collected once and every later question is asked against
 	// that list rather than against the whole session. Subsumption and the hole
 	// union both need to compare a record with its peers, and doing either by
@@ -498,25 +514,16 @@ func newCoverIndex(events []*session.Event) coverIndex {
 	// Subsumption and corrections are judged among records of the same
 	// isolation scope, because prompt assembly never applies records from two
 	// scopes to one prompt.
-	var recAt []int
-	var recs []*session.Event
-	type scoped struct {
-		at   []int
-		recs []*session.Event
-	}
-	byScope := make(map[string]*scoped)
-	for j, ev := range events {
-		if hasCompaction(ev) {
-			recAt = append(recAt, j)
-			recs = append(recs, ev)
-			g := byScope[ev.IsolationScope]
-			if g == nil {
-				g = &scoped{}
-				byScope[ev.IsolationScope] = g
-			}
-			g.at = append(g.at, j)
-			g.recs = append(g.recs, ev)
+	recAt, recs := set.at, set.recs
+	byScope := make(map[string]*recordSet)
+	for k, ev := range recs {
+		g := byScope[ev.IsolationScope]
+		if g == nil {
+			g = &recordSet{}
+			byScope[ev.IsolationScope] = g
 		}
+		g.at = append(g.at, recAt[k])
+		g.recs = append(g.recs, ev)
 	}
 
 	var idx coverIndex

@@ -1618,32 +1618,178 @@ func TestTailRetentionDoesNotReadAnotherScopesRecordAsACorrection(t *testing.T) 
 }
 
 // TestTailRetentionFoldsARecordASiblingBranchSupersedes pins that a record on a
-// sibling branch does not subsume one of the branch's own records when the
-// seeds are chosen.
+// sibling branch does not subsume one of the branch's own records, or displace
+// it as the record covering the branch's events, when the window is chosen.
 //
-// SB covers SA's range and sits later, so judged across the whole session SB
-// subsumes SA. root.A's prompt never shows SB, so SA is still there; leaving it
-// out of the seeds kept it beside root.A's next rolling summary for good.
+// SA and SB share a range, and SB sits later and names root.A's a1 and a2 as
+// holes, as newSummaryEvent writes it: holes are collected across branches.
+// Judged across the whole session SB subsumes SA. root.A's prompt never shows
+// SB, so SA is still there; leaving it out of the seeds kept it beside root.A's
+// next rolling summary for good. Letting SB displace SA in the cover index
+// while the seeds still saw SA put a1 and a2 into the window raw as well as
+// inside SA's seed, so the summarizer was handed them twice.
 func TestTailRetentionFoldsARecordASiblingBranchSupersedes(t *testing.T) {
 	t.Parallel()
 
-	onBranch := func(ev *session.Event, branch string) *session.Event {
+	events := siblingRecordEvents()
+	scope := TurnScope{Branch: "root.A"}
+	window := selectTailRetentionWindow(events, 1, scope)
+	if diff := cmp.Diff([]string{"SA", "a3", "a4"}, ids(window)); diff != "" {
+		t.Fatalf("root.A window (-want +got):\n%s\nSA is still in root.A's prompt and covers a1 and a2, so root.A must fold it and offer neither raw", diff)
+	}
+	summary, err := newSummaryEvent(window, events, genai.NewContentFromText("folded summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	summary.ID, summary.InvocationID, summary.Timestamp = "t", "compaction-t", at(100)
+	if diff := cmp.Diff([]string{"t", "a5"}, ids(Apply(visibleTo(scope, append(slices.Clone(events), summary))))); diff != "" {
+		t.Errorf("root.A prompt after the fold (-want +got):\n%s", diff)
+	}
+}
+
+// siblingRecordEvents is two sibling branches, each summarized by its own
+// record over the same range, with the later record naming the other branch's
+// events as holes.
+func siblingRecordEvents() []*session.Event {
+	on := func(ev *session.Event, branch string) *session.Event {
 		ev.Branch = branch
 		return ev
 	}
-	events := []*session.Event{
-		onBranch(textEvent("a1", "invA1", 1, "A one"), "root.A"),
-		onBranch(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
-		onBranch(compactionEvent("SA", 3, 1, 2, "summary of A"), "root.A"),
-		onBranch(compactionEvent("SB", 4, 1, 2, "summary of B"), "root.B"),
-		onBranch(textEvent("a3", "invA2", 5, "A three"), "root.A"),
-		onBranch(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
-		onBranch(textEvent("a5", "invA3", 7, "A five"), "root.A"),
+	return []*session.Event{
+		on(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+		on(textEvent("b1", "invB1", 1, "B one"), "root.B"),
+		on(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+		on(modelTextEvent("b2", "invB1", 2, "B two"), "root.B"),
+		on(compactionEvent("SA", 3, 1, 2, "summary of A", excl("invB1", 1), excl("invB1", 2)), "root.A"),
+		on(compactionEvent("SB", 4, 1, 2, "summary of B", excl("invA1", 1), excl("invA1", 2)), "root.B"),
+		on(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+		on(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+		on(textEvent("a5", "invA3", 7, "A five"), "root.A"),
 	}
+}
 
-	got := ids(selectTailRetentionWindow(events, 1, TurnScope{Branch: "root.A"}))
-	if diff := cmp.Diff([]string{"SA", "a3", "a4"}, got); diff != "" {
-		t.Errorf("root.A window (-want +got):\n%s\nSA is still in root.A's prompt, so root.A must fold it", diff)
+// visibleTo returns the events scope can see, which is what the turn's prompt
+// is assembled from.
+func visibleTo(scope TurnScope, events []*session.Event) []*session.Event {
+	var out []*session.Event
+	for _, ev := range events {
+		if scope.visible(ev) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// TestTailRetentionSelectionAgreesWithTheTurnsPrompt pins that every path in
+// one selection reads the same record set: the records the turn can see.
+//
+// Each case has a record the turn cannot see that, read by one path and not
+// another, makes the paths disagree about which records survive. Whatever the
+// window, it must be built from the turn's own prompt: every raw event in it is
+// raw in that prompt, and every seed is a summary that prompt shows. A path
+// reading a wider or narrower set breaks one of the two, as each earlier fix
+// for one path did for the next.
+func TestTailRetentionSelectionAgreesWithTheTurnsPrompt(t *testing.T) {
+	t.Parallel()
+
+	inB := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task-b"
+		return ev
+	}
+	on := func(ev *session.Event, branch string) *session.Event {
+		ev.Branch = branch
+		return ev
+	}
+	tests := []struct {
+		name   string
+		events func(t *testing.T) []*session.Event
+		scope  TurnScope
+		want   []string
+	}{
+		{
+			name:   "sibling branch record with holes",
+			events: func(*testing.T) []*session.Event { return siblingRecordEvents() },
+			scope:  TurnScope{Branch: "root.A"},
+			want:   []string{"SA", "a3", "a4"},
+		},
+		{
+			// X summarizes a1 and a2 for the child branch, whose records
+			// root.A's prompt does not apply, so a1 and a2 are raw there and
+			// root.A has to be able to compact them.
+			name: "child branch record",
+			events: func(*testing.T) []*session.Event {
+				return []*session.Event{
+					on(textEvent("a1", "invA1", 1, "A one"), "root.A"),
+					on(modelTextEvent("a2", "invA1", 2, "A two"), "root.A"),
+					on(compactionEvent("X", 3, 1, 2, "child summary"), "root.A.x"),
+					on(textEvent("a3", "invA2", 5, "A three"), "root.A"),
+					on(modelTextEvent("a4", "invA2", 6, "A four"), "root.A"),
+					on(textEvent("a5", "invA3", 7, "A five"), "root.A"),
+				}
+			},
+			scope: TurnScope{Branch: "root.A"},
+			want:  []string{"a1", "a2", "a3", "a4"},
+		},
+		{
+			// Route A: another scope's fold spans rb's range and would subsume
+			// it.
+			name: "another scope's fold spans the turn's record",
+			events: func(t *testing.T) []*session.Event {
+				events := []*session.Event{
+					textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 3, "a1"),
+					compactionEvent("s1", 4, 1, 3, "summary one"),
+					inB(textEvent("x", "inv-x", 2, "another scope's event")),
+					inB(compactionEvent("rb", 4, 2, 2, "task-b summary")),
+					textEvent("c", "inv2", 5, "q2"), modelTextEvent("d", "inv2", 6, "a2"),
+					compactionEvent("s2", 7, 5, 6, "summary two"),
+					textEvent("e", "inv3", 8, "q3"), modelTextEvent("f", "inv3", 9, "a3"),
+					textEvent("g", "inv4", 10, "q4"),
+					inB(textEvent("b1", "invB1", 11, "B one")), inB(modelTextEvent("b2", "invB1", 12, "B two")),
+					inB(textEvent("b3", "invB2", 13, "B three")),
+				}
+				summary, err := newSummaryEvent(selectTailRetentionWindow(events, 1, TurnScope{}), events, genai.NewContentFromText("folded summary", "model"), nil)
+				if err != nil {
+					t.Fatalf("newSummaryEvent() error = %v", err)
+				}
+				summary.ID, summary.Timestamp = "t", at(100)
+				return append(events, summary)
+			},
+			scope: TurnScope{IsolationScope: "task-b"},
+			want:  []string{"rb", "b1", "b2"},
+		},
+		{
+			// Route B: another scope's record with the same range and summary
+			// would be grouped with rb as its correction.
+			name: "another scope's record reads as a correction",
+			events: func(*testing.T) []*session.Event {
+				return []*session.Event{
+					compactionEvent("u", 3, 1, 3, "same summary"),
+					inB(textEvent("x", "inv-x", 2, "task-b event")),
+					inB(compactionEvent("rb", 4, 1, 3, "same summary")),
+					inB(textEvent("b1", "invB1", 5, "B one")), inB(modelTextEvent("b2", "invB1", 6, "B two")),
+					inB(textEvent("b3", "invB2", 7, "B three")),
+				}
+			},
+			scope: TurnScope{IsolationScope: "task-b"},
+			want:  []string{"rb", "b1", "b2"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			events := tc.events(t)
+			window := selectTailRetentionWindow(events, 1, tc.scope)
+			prompt := Apply(visibleTo(tc.scope, events))
+			for _, ev := range window {
+				if !slices.ContainsFunc(prompt, func(p *session.Event) bool { return p.ID == ev.ID }) {
+					t.Errorf("window %v holds %s, which the turn's prompt %v does not show", ids(window), ev.ID, ids(prompt))
+				}
+			}
+			if diff := cmp.Diff(tc.want, ids(window)); diff != "" {
+				t.Errorf("window (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
