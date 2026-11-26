@@ -490,8 +490,9 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		// invocation first seen before endID. An event from endID or a later
 		// invocation may be a call no turn has yet had the chance to answer,
 		// and when no event follows the window, the window ends where this
-		// candidate's slice does, so any event a later turn adds extends the
-		// slice. In both cases a later candidate may still enlarge the window.
+		// candidate's slice does, so whatever a later invocation adds in the
+		// same scope follows it in a later candidate's slice. In both cases a
+		// later candidate may still enlarge the window.
 		if refused != nil && !strictlyContains(window, refused) {
 			if next := eventAfter(scoped, refused); cut || (next != nil && position[next.InvocationID] < position[endID]) {
 				pinned = true
