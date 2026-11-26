@@ -378,8 +378,8 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 		// event a summary already stands in for is not re-summarized unless
 		// overlap asked for it. Summaries are not re-summarized here, so on
 		// its own a sliding-window compaction is a constant-factor reduction
-		// rather than a bound; withFoldedChain rolls the summaries up when
-		// MaxSummaryTokens asks for a bound.
+		// rather than a bound; withFoldedChain rolls the summaries up unless
+		// MaxSummaryTokens is negative.
 		if hasCompaction(ev) || staleAt(first+off, ev) {
 			continue
 		}
@@ -402,7 +402,9 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // withFoldedChain returns window with the summaries already standing in its
 // branch and isolation scope prepended, when together they hold more than
 // budget estimated tokens, so the summary built from it rolls the chain up
-// into one. Otherwise, or when budget is zero, window comes back unchanged.
+// into one. A zero budget rolls up any chain at all, which keeps one rolling
+// summary per scope. Otherwise, or when budget is negative, window comes back
+// unchanged.
 //
 // The fold rides on a window that is being summarized anyway rather than
 // running as a pass of its own. The chain only grows when a window is
@@ -424,12 +426,12 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // adk-python's sliding window never re-summarizes a summary (compaction.py,
 // the filter on events_to_compact in _run_compaction_for_sliding_window_config);
 // only its token-threshold path seeds the latest compaction. With the sliding
-// window alone its chain is unbounded. This diverges on purpose and only when
-// asked: a session that outgrows the model window fails every later turn, and
-// a failed turn skips compaction, so the chain is not something it can recover
-// from on its own.
+// window alone its chain is unbounded. This diverges on purpose, by default: a
+// session that outgrows the model window fails every later turn, and a failed
+// turn skips compaction, so the chain is not something it can recover from on
+// its own. A negative budget restores the reference behavior.
 func withFoldedChain(events, window []*session.Event, budget int) []*session.Event {
-	if budget <= 0 || len(window) == 0 {
+	if budget < 0 || len(window) == 0 {
 		return window
 	}
 	// One record set for the whole fold: the records the window's branch and
@@ -466,7 +468,9 @@ func withFoldedChain(events, window []*session.Event, budget int) []*session.Eve
 	for _, seed := range seeds {
 		contents = append(contents, seed.LLMResponse.Content)
 	}
-	if EstimateTokensFromContents(contents) <= budget {
+	// Zero is not compared: a chain of summaries too short to count as a
+	// token is still a chain.
+	if budget > 0 && EstimateTokensFromContents(contents) <= budget {
 		return window
 	}
 	return append(seeds, raw...)

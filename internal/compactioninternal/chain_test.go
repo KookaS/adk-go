@@ -60,7 +60,8 @@ func TestSlidingWindowFoldsChainOverBudget(t *testing.T) {
 		budget     int
 		wantWindow []string
 	}{
-		{name: "zero never folds", budget: 0, wantWindow: []string{"e", "f"}},
+		{name: "negative never folds", budget: -1, wantWindow: []string{"e", "f"}},
+		{name: "zero always folds", budget: 0, wantWindow: []string{"s1", "s2", "e", "f"}},
 		// The chain holds 20 tokens, so a budget of exactly 20 is not exceeded.
 		{name: "chain at the budget stays", budget: 20, wantWindow: []string{"e", "f"}},
 		{name: "chain over the budget folds", budget: 19, wantWindow: []string{"s1", "s2", "e", "f"}},
@@ -292,7 +293,7 @@ func TestRefusedRollUpRetriesOnceWithTheWindowAlone(t *testing.T) {
 		},
 		{
 			name:        "refused window that rolled nothing up",
-			budget:      0,
+			budget:      -1,
 			err:         tooLarge,
 			wantWindows: [][]string{{"e", "f"}},
 		},
@@ -500,6 +501,22 @@ func TestFoldRollsUpAMemberAnotherScopesRecordSpans(t *testing.T) {
 				t.Errorf("folded window mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestZeroBudgetFoldsSummariesTooShortToCount: a summary under four characters
+// estimates as zero tokens, and a zero budget still rolls it up.
+func TestZeroBudgetFoldsSummariesTooShortToCount(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		compactionEvent("s1", 2, 1, 1, "ok"),
+		textEvent("b", "inv2", 3, "q2"),
+	}
+	window := events[2:]
+	if diff := cmp.Diff([]string{"s1", "b"}, ids(withFoldedChain(events, window, 0))); diff != "" {
+		t.Errorf("window mismatch (-want +got):\n%s", diff)
 	}
 }
 

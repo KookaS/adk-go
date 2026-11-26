@@ -216,7 +216,12 @@ func TestCompactionE2E(t *testing.T) {
 	}
 	r := testutil.NewTestAgentRunnerWithCompaction(t, a, &compaction.Config{
 		CompactionInterval: 2,
-		Summarizer:         summarizer,
+		// Rolling up is off because the cassette was recorded without it: the
+		// default would hand the second summarizer call the first summary too,
+		// and that request is not in the recording. Re-recording needs a live
+		// model, which this test must not call.
+		MaxSummaryTokens: -1,
+		Summarizer:       summarizer,
 	})
 
 	const sessionID = "compaction_session"

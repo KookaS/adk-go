@@ -101,11 +101,14 @@ type RuntimeAPIControllerConfig struct {
 	// Compaction enables context compaction for the runners this controller
 	// creates, replacing older session events with summaries.
 	//
-	// The sliding window reduces prompt size by a constant factor rather than
-	// bounding it. Only tail retention bounds growth, and it only fires when
-	// more events accumulate between sliding-window compactions than
-	// EventRetentionSize holds back, so a short interval with a large retention
-	// size leaves it idle. See [compaction.Config].
+	// By default the sliding window rolls its earlier summaries into each new
+	// one, which keeps one rolling summary per branch and isolation scope. A
+	// negative MaxSummaryTokens turns that off, and the prompt then grows with
+	// the conversation. Tail retention also bounds the prompt and catches a
+	// single long turn, but it only fires when more events accumulate between
+	// sliding-window compactions than EventRetentionSize holds back, so a short
+	// interval with a large retention size leaves it idle. See
+	// [compaction.Config].
 	//
 	// optional
 	Compaction *compaction.Config

@@ -109,14 +109,39 @@ func TestMaxSummaryTokensCarriesFactsThroughRollUps(t *testing.T) {
 	}
 }
 
-// TestZeroMaxSummaryTokensKeepsTheChain pins the default: with no budget,
-// sliding-window summaries are never rolled up, as before the option existed.
-func TestZeroMaxSummaryTokensKeepsTheChain(t *testing.T) {
+// TestZeroMaxSummaryTokensKeepsOneRollingSummary pins the default: every
+// sliding-window compaction rolls up the summary before it.
+func TestZeroMaxSummaryTokensKeepsOneRollingSummary(t *testing.T) {
 	t.Parallel()
 
 	m := &windowModel{replyLen: 50}
 	s := &shapedSummarizer{size: 100}
 	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, Summarizer: s})
+
+	const turns = 6
+	for i := 1; i <= turns; i++ {
+		if err := swTurn(t, r, "s", userText(i, 50, 0)); err != nil {
+			t.Fatalf("turn %d: %v", i, err)
+		}
+	}
+	if got := summariesIn(m.last()); got != 1 {
+		t.Errorf("last prompt carries %d summaries, want 1", got)
+	}
+	for i, w := range s.windows[1:] {
+		if strings.Count(w, summaryMarker) != 1 {
+			t.Errorf("window %d handed %d earlier summaries to the summarizer, want the previous one", i+2, strings.Count(w, summaryMarker))
+		}
+	}
+}
+
+// TestNegativeMaxSummaryTokensKeepsTheChain pins the opt-out: sliding-window
+// summaries are never rolled up, as before the option existed.
+func TestNegativeMaxSummaryTokensKeepsTheChain(t *testing.T) {
+	t.Parallel()
+
+	m := &windowModel{replyLen: 50}
+	s := &shapedSummarizer{size: 100}
+	r, _ := newCompactionRunner(t, m, &compaction.Config{CompactionInterval: 1, MaxSummaryTokens: -1, Summarizer: s})
 
 	const turns = 6
 	for i := 1; i <= turns; i++ {
