@@ -201,13 +201,14 @@ type Config struct {
 	// example: with a negative MaxSummaryTokens, with a positive one the
 	// summaries are still under, when no summary in scope can be rolled up,
 	// when the Summarizer refuses the roll-up (see MaxSummaryTokens), and when
-	// the window holds nothing but overlap. In all of these the overlap is
-	// repeated, not shared: an invocation pulled back in is described by both
-	// summaries, so the model sees it twice and the prompt carries roughly
-	// OverlapSize invocations of extra text per summary. That cannot be
-	// trimmed away afterwards, because by then the repetition lives inside
-	// summary prose rather than in the ranges. Leave it at zero unless
-	// summaries are visibly losing the thread between windows.
+	// the window holds nothing but overlap. The overlap is then repeated, not
+	// shared: an invocation pulled back in is usually described by both
+	// summaries (a new summary that re-reads an earlier one's whole range
+	// replaces it instead), so the model sees it twice and the prompt
+	// carries roughly OverlapSize invocations of extra text per summary.
+	// That cannot be trimmed away afterwards, because by then the repetition
+	// lives inside summary prose rather than in the ranges. Leave it at zero
+	// unless summaries are visibly losing the thread between windows.
 	//
 	// With OverlapSize above zero, at any MaxSummaryTokens, selection can
 	// return a window holding only turns that are already summarized, for
