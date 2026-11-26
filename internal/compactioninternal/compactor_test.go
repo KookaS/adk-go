@@ -900,6 +900,50 @@ func TestSlidingWindowSkipsWindowNotLargerThanLastSummary(t *testing.T) {
 			},
 		},
 		{
+			// inv2 opened c-p2, but its answer would come after the sub-agent's
+			// event on another branch, outside the slice the window is taken
+			// from, so no later turn can enlarge [u1 m1].
+			name: "a window whose wider candidate is scope-cut after a call the newest turn opened is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: slices.Concat(
+				[]*session.Event{
+					textEvent("e0", "inv0", 1, "q0"),
+					compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+					textEvent("u1", "inv1", 3, "hi"), modelTextEvent("m1", "inv1", 4, "yo"),
+					callEvent("p2", "inv2", 5, "c-p2"),
+				},
+				onBranch("sub", textEvent("sub2", "inv2", 6, "sub")),
+			),
+			wantWindow: []string{"u1", "m1"},
+		},
+		{
+			// inv3, interleaved, opened c3 right after [u1 u2 m1], and no turn
+			// has had the chance to answer it yet.
+			name: "a window followed by a call a later interleaved invocation opened waits",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 3, "hi"), textEvent("u2", "inv2", 4, "q2"),
+				modelTextEvent("m1", "inv1", 5, "yo"), callEvent("p3", "inv3", 6, "c3"),
+				modelTextEvent("m2", "inv2", 7, "a2"),
+			},
+		},
+		{
+			// inv4 has had the chance to answer c3 and did not.
+			name: "a window followed by a call a later interleaved invocation left open is summarized",
+			cfg:  compaction.Config{CompactionInterval: 1},
+			events: []*session.Event{
+				textEvent("e0", "inv0", 1, "q0"),
+				compactionEvent("s0", 2, 1, 1, strings.Repeat("x", 200)),
+				textEvent("u1", "inv1", 3, "hi"), textEvent("u2", "inv2", 4, "q2"),
+				modelTextEvent("m1", "inv1", 5, "yo"), callEvent("p3", "inv3", 6, "c3"),
+				modelTextEvent("m2", "inv2", 7, "a2"),
+				textEvent("u4", "inv4", 8, "q4"),
+			},
+			wantWindow: []string{"u1", "u2", "m1"},
+		},
+		{
 			// [u1] is refused and inv2 does not enlarge it, but inv3 answers c1
 			// and gives a window that does. That one is refused too, and can
 			// still grow, so neither is summarized.

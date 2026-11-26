@@ -172,11 +172,14 @@ type Config struct {
 	// summaries of a roughly fixed length compacts less often instead of
 	// growing the prompt. A summarizer whose summaries grow with their input
 	// can still grow it. A skipped window that extending cannot enlarge, for
-	// any reason, is summarized as it is: at once when it was cut short at a
-	// change of branch or isolation scope, and otherwise once a later turn has
-	// had the chance to enlarge it and has not, such as by answering the tool
-	// call it stops before. The first summary in a branch and isolation scope
-	// has nothing to be compared with and is always written.
+	// any reason, is summarized as it is: at once when extending it is cut
+	// short at a change of branch or isolation scope, and otherwise once an
+	// invocation later than the one that opened what stops it, such as an
+	// unanswered tool call, has completed without enlarging it. A turn that
+	// resumes a paused invocation keeps that invocation's ID and does not
+	// count, so in a session driven only by resumes the window waits until a
+	// turn with a new invocation arrives. The first summary in a branch and
+	// isolation scope has nothing to be compared with and is always written.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

@@ -287,11 +287,12 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // sub-agent's output on its own branch is the ordinary case. The cut before an
 // unanswered call holds it too, until the call is answered, which may be
 // never. Refusing a window that cannot grow would refuse the same one on every
-// later turn. So a scope-cut window is summarized as it is when refused. Any
-// other refused window is summarized as it is only once a wider candidate
-// fails to enlarge it, by not strictly containing it or by being empty,
-// after a turn has had the chance to lift what stops it. Otherwise it comes
-// back as nil, to be retried wider once more invocations arrive.
+// later turn. So a refused window is summarized as it is once no later
+// candidate can enlarge it: at once when it or a wider candidate is
+// scope-cut, since the slice it is taken from is then fixed, and otherwise
+// once a wider candidate fails to enlarge it through an invocation later than
+// the one that opened what stops it. Otherwise it comes back as nil, to be
+// retried wider once more invocations arrive.
 func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap int, worth func([]*session.Event) bool) ([]*session.Event, bool) {
 	if interval <= 0 {
 		return nil, false
@@ -459,10 +460,11 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 	}
 
 	// pinned reports that the largest refused window may never be enlarged:
-	// it was scope-cut, or a wider candidate already failed to enlarge it. A
-	// scope cut stays where it is, and the call a window stopped before may
-	// never be answered, so refusing a pinned window could refuse it on every
-	// later turn.
+	// it or a wider candidate was scope-cut, or a wider candidate failed to
+	// enlarge it although it ends with an invocation later than the one that
+	// opened the event right after the refused window. A scope cut stays where
+	// it is, and the call a window stopped before may never be answered, so
+	// refusing a pinned window could refuse it on every later turn.
 	var refused []*session.Event
 	pinned := false
 	for k := interval - 1; k < len(newPositions); k++ {
@@ -471,16 +473,16 @@ func selectWorthwhileSlidingWindow(events []*session.Event, interval, overlap in
 		if len(window) == 0 && k == interval-1 {
 			return nil, false
 		}
-		// A wider candidate that does not enlarge the refused window is the
-		// refused window again, an empty one, or a run past a blocked head that
-		// starts after the refused window, which summarizing would leave raw
-		// ahead of it. It is not asked. It shows widening failed only once a
-		// turn has had the chance to lift what stops the window: when the event
-		// right after the refused window arrived with endID itself, the call
-		// endID opened may be answered by the next turn. A later candidate can
-		// still enlarge the window once that happens.
+		// A wider candidate that does not strictly contain the refused window
+		// cannot be summarized in its place, since that would leave part of
+		// the refused window raw or summarize it twice, so it is not asked. It
+		// shows widening failed when its slice is scope-cut, which fixes it, or
+		// when the event right after the refused window belongs to an
+		// invocation earlier than endID. An event from endID or a later
+		// invocation may be a call no turn has yet had the chance to answer, so
+		// a later candidate may still enlarge the window.
 		if refused != nil && !strictlyContains(window, refused) {
-			if next := eventAfter(scoped, refused); next == nil || next.InvocationID != endID {
+			if next := eventAfter(scoped, refused); cut || next == nil || position[next.InvocationID] < position[endID] {
 				pinned = true
 			}
 			continue
