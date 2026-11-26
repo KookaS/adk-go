@@ -112,16 +112,6 @@ func callObligationKey(call *genai.FunctionCall, eventIndex int) string {
 	return fmt.Sprintf("\x00no-id\x00%d\x00%s", eventIndex, call.Name)
 }
 
-// LatestCompactionEvent returns the newest compaction event in events that no
-// other compaction subsumes, or nil when events holds no compaction at all.
-//
-// A compaction is subsumed when another compaction fully contains its range: a
-// strictly wider range, or an identical range of the same branch and isolation
-// scope appearing later in the stream.
-//
-// Ties are broken by stream position rather than by greatest end timestamp,
-// because the summary written later saw more history and supersedes the earlier
-// one even when both cover the same range.
 // LatestCompactionEventInScope is [LatestCompactionEvent] restricted to records
 // belonging to one branch and isolation scope.
 //
@@ -143,6 +133,18 @@ func LatestCompactionEventInScope(events []*session.Event, branch, isolationScop
 	return LatestCompactionEvent(scoped)
 }
 
+// LatestCompactionEvent returns the newest compaction event in events that no
+// other compaction subsumes, or nil when events holds no compaction at all.
+//
+// A compaction is subsumed by a later one in the stream that stands in for
+// every event it covers: a range containing its range with no hole it lacks,
+// whatever the scope, or an identical range of the same branch and isolation
+// scope. Two records of different scopes over one range therefore both stand
+// unless the later one covers everything the earlier one covers.
+//
+// Ties are broken by stream position rather than by greatest end timestamp,
+// because the summary written later saw more history and supersedes the earlier
+// one even when both cover the same range.
 func LatestCompactionEvent(events []*session.Event) *session.Event {
 	// Records collected once: asking isCompactionSubsumed per record would
 	// rescan the whole session each time.
@@ -466,14 +468,35 @@ func UncoveredEvents(sess session.Session) int {
 	return n
 }
 
-// uncoverableEvents returns the uncovered events selection keeps raw: those no
-// scoped summary can cover, because they share their invocation and
-// microsecond with an event of another branch or isolation scope, and, so that
-// no tool exchange whose call carries an ID is split, the uncovered events
-// holding a call or response paired with one of them, together with every
-// event sharing such a partner's instant. The rule applies again to what that
-// adds, so the set chains through exchanges and instants until it stops
-// growing. Events with no invocation ID take part like any other.
+// uncoverableEvents returns the uncovered events selection keeps raw.
+//
+// An event is stuck when no scoped summary can cover it: it shares its
+// invocation and microsecond with an event of another branch or isolation
+// scope (a tie), or it is a call or response whose partner sits on another
+// scope, which no single scoped summary can hold together. The invariant on top
+// of that is: an exchange, a call with ID together with every response that
+// can answer it, is either entirely raw or entirely eligible. When any of its
+// uncovered members is stuck, every uncovered member is, and so is every
+// uncovered event sharing a stuck event's instant, since a summary naming the
+// stuck one as a hole would exclude those too. The rule applies again to what
+// that adds, until the set stops growing. Events with no invocation ID take
+// part like any other.
+//
+// Which responses can answer a call is approximated by its ID alone, in any
+// scope, erring toward linking too much, which only keeps more raw. A
+// response is linked to every call of its ID opened since the count of
+// unanswered calls of that ID was last zero, including those another
+// response already answered, since nothing tells which call each response
+// answers when an ID is reused while open. With none open it is linked to
+// the whole group that last closed, and to any long-running call still
+// waiting for its final result, because a long-running tool answers once with
+// a placeholder and again with the result, possibly after another turn
+// reused the ID.
+//
+// The one exception is a call with no ID: no response can be matched to it,
+// so its response may be summarized while it stays raw. The cost of erring
+// toward raw is that parallel branches reusing an open ID are linked across
+// scopes, so their exchanges stay raw even when nothing is tied.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -503,23 +526,30 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	scopes := make(map[instant][]scopeKey)
 	uncovered := make(map[instant][]*session.Event)
 	isUncovered := make(map[*session.Event]bool)
-	// A response is linked to every obligation of its ID still open, in any
-	// scope, and closes them all, the way longestSelfContainedPrefix closes
-	// an ID with one response. With none open it is linked to the call its ID
-	// last answered: a long-running tool answers once with a placeholder and
-	// again with the result. Which call a response answers cannot be told
-	// apart when an ID is reused while open, so every candidate stays raw with
-	// it, never one half of an exchange. Pairing one call per response split
-	// exchanges that way: parallel branches reusing an ID crossed their
-	// pairs, and a placeholder took the call from the final result. Closing
-	// the ID is what keeps a later turn that reuses it apart from the tied
-	// one. Responses are applied before an event's own obligations.
+	// Exchanges are grouped per ID as the events go by. group holds the calls
+	// since the count of unanswered ones, open, was last zero; a response is
+	// linked to the whole group, then lowers the count. When the count
+	// reaches zero the group is closed, and a surplus response is linked to
+	// the last closed group and to the long-running calls still waiting.
+	// Responses are applied before an event's own obligations.
+	//
+	// A call from another invocation while the ID is open starts a new group,
+	// carrying the old one's calls to the next response only. Otherwise one
+	// call an interrupted run left unanswered would keep the count above zero
+	// for the rest of the session and fold every later reuse of its ID into
+	// one exchange.
 	//
 	// Keyed by the bare ID, not by scope: a graph workflow's function
 	// response reaches the root on branch "", away from its call.
 	partners := make(map[*session.Event][]*session.Event)
-	open := make(map[string][]*session.Event)
-	answered := make(map[string]*session.Event)
+	group := make(map[string][]*session.Event)
+	open := make(map[string]int)
+	groupInv := make(map[string]string)
+	carried := make(map[string][]*session.Event)
+	closed := make(map[string][]*session.Event)
+	waiting := make(map[string][]*session.Event)
+	type link struct{ call, resp *session.Event }
+	var crossScope []link
 	// Events with no invocation ID count too. Their holes are keyed by "" and
 	// the timestamp, so they tie like any other, and one can answer a tied
 	// call.
@@ -536,23 +566,45 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 			isUncovered[ev] = true
 		}
 		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			calls := open[resp.ID]
-			if len(calls) == 0 {
-				prev := answered[resp.ID]
-				if prev == nil {
-					continue
-				}
-				calls = []*session.Event{prev}
+			id := resp.ID
+			var calls []*session.Event
+			if open[id] > 0 {
+				calls = slices.Clone(group[id])
+			} else {
+				calls = append(slices.Clone(closed[id]), waiting[id]...)
+				delete(waiting, id)
 			}
+			calls = append(calls, carried[id]...)
+			delete(carried, id)
 			for _, call := range calls {
+				if call.Branch != ev.Branch || call.IsolationScope != ev.IsolationScope {
+					crossScope = append(crossScope, link{call, ev})
+				}
 				partners[call] = append(partners[call], ev)
 				partners[ev] = append(partners[ev], call)
 			}
-			answered[resp.ID] = calls[len(calls)-1]
-			delete(open, resp.ID)
+			if open[id] == 0 {
+				continue
+			}
+			if open[id]--; open[id] == 0 {
+				closed[id] = calls
+				for _, call := range group[id] {
+					if slices.Contains(call.LongRunningToolIDs, id) {
+						waiting[id] = append(waiting[id], call)
+					}
+				}
+				delete(group, id)
+			}
 		}
 		for _, id := range obligationIDs(ev) {
-			open[id] = append(open[id], ev)
+			if open[id] > 0 && groupInv[id] != ev.InvocationID {
+				carried[id] = append(carried[id], group[id]...)
+				delete(group, id)
+				open[id] = 0
+			}
+			group[id] = append(group[id], ev)
+			groupInv[id] = ev.InvocationID
+			open[id]++
 		}
 	}
 
@@ -560,6 +612,17 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	for k, s := range scopes {
 		if len(s) > 1 {
 			queue = append(queue, k)
+		}
+	}
+	// Each uncovered end of a cross-scope link, even when the other end is
+	// already summarized: a call whose response sits on another scope never
+	// enters a self-contained run of its own scope, so left eligible it would
+	// stay uncovered and pin every later window.
+	for _, l := range crossScope {
+		for _, ev := range []*session.Event{l.call, l.resp} {
+			if isUncovered[ev] {
+				queue = append(queue, instantOf(ev))
+			}
 		}
 	}
 	done := make(map[instant]bool)

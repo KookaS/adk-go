@@ -172,12 +172,16 @@ type Config struct {
 	// number of passes, so a backlog drains several windows per invocation.
 	//
 	// Events of one invocation that share a timestamp, at microsecond
-	// precision, across scopes cannot be covered by a scoped summary, so they
-	// stay in the prompt uncompacted. So do the tool calls and responses
-	// paired with them and the events sharing those partners' timestamps, and
-	// in turn the partners of those, so a tool exchange is never split. A
+	// precision, across scopes cannot be covered by a scoped summary, and
+	// neither can a function call and its response on different scopes, so
+	// they stay in the prompt uncompacted. A tool exchange, a call together
+	// with every response sharing its ID that may answer it, keeps all of its
+	// events not yet compacted raw when any of them has to stay raw, along
+	// with the events sharing those events' timestamps, and so on in turn. A
 	// function call with no ID is the exception: no response can be matched
-	// to it, so its response may be summarized while it stays raw.
+	// to it, so its response may be summarized while it stays raw. Parallel
+	// branches that reuse a call ID while it is open keep their exchanges
+	// raw, since which call each response answers cannot be told.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

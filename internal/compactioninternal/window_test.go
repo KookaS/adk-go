@@ -1601,7 +1601,10 @@ func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 			// A long-running tool answers its call once with a placeholder and
 			// again with the result. The placeholder closing the call must not
 			// leave the result unpaired, or it is summarized while the call
-			// stays raw.
+			// stays raw. The long-running marker plays no part in this row:
+			// r falls back to the group p closed, which holds c anyway. It
+			// matters once another turn reuses the ID, a row of
+			// TestSlidingWindowKeepsEachExchangeWhole.
 			name: "tied long-running call keeps its final response",
 			events: []*session.Event{
 				textEvent("q0", "inv0", 1, "q0"),
@@ -1661,6 +1664,282 @@ func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 				t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
 			}
 			// The tied events stay raw: visible, not lost.
+			if diff := cmp.Diff(tt.wantRaw, raw); diff != "" {
+				t.Errorf("events left raw mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSlidingWindowKeepsEachExchangeWhole pins the pairing invariant of
+// uncoverableEvents: a call with ID and every response that can answer it are
+// either all raw or all eligible, and one stuck member, by a tie or by its
+// partner sitting on another scope, keeps the whole exchange raw.
+//
+// Each earlier rule split some shape that a later one was written for, so
+// every shape seen so far has a row here.
+func TestSlidingWindowKeepsEachExchangeWhole(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		events     []*session.Event
+		wantChosen [][]string
+		wantRaw    []string
+	}{
+		{
+			// rA answers both open calls, cC reopens call_0 before rB
+			// arrives, and rB must stay with cB as well as cC.
+			name: "ID reopened before a late response, first call tied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("cA", "inv0", 2, "call_0"), "fan.a", ""),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				onScope(callEvent("cB", "inv0", 3, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rA", "inv0", 4, "call_0"), "fan.a", ""),
+				onScope(callEvent("cC", "inv0", 5, "call_0"), "fan.c", ""),
+				onScope(responseEvent("rB", "inv0", 6, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rC", "inv0", 7, "call_0"), "fan.c", ""),
+				onScope(modelTextEvent("aA", "inv0", 8, "aA"), "fan.a", ""),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"aA"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "nX", "cB", "rA", "cC", "rB", "rC"},
+		},
+		{
+			name: "ID reopened before a late response, reopening call tied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("cA", "inv0", 2, "call_0"), "fan.a", ""),
+				onScope(callEvent("cB", "inv0", 3, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rA", "inv0", 4, "call_0"), "fan.a", ""),
+				onScope(callEvent("cC", "inv0", 5, "call_0"), "fan.c", ""),
+				onScope(modelTextEvent("nX", "inv0", 5, "x"), "fan.x", ""),
+				onScope(responseEvent("rB", "inv0", 6, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rC", "inv0", 7, "call_0"), "fan.c", ""),
+				onScope(modelTextEvent("aA", "inv0", 8, "aA"), "fan.a", ""),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"aA"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "cB", "rA", "cC", "nX", "rB", "rC"},
+		},
+		{
+			// The same in one scope, where no cross-scope link hides it: rB
+			// may answer cB, so it stays raw with the tied cA.
+			name: "ID reopened before a late response, one scope",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cA", "inv0", 2, "call_0"),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				callEvent("cB", "inv0", 3, "call_0"),
+				responseEvent("rA", "inv0", 4, "call_0"),
+				callEvent("cC", "inv0", 5, "call_0"),
+				responseEvent("rB", "inv0", 6, "call_0"),
+				responseEvent("rC", "inv0", 7, "call_0"),
+				modelTextEvent("a0", "inv0", 8, "a0"),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "nX", "cB", "rA", "cC", "rB", "rC"},
+		},
+		{
+			// Branch a's next model turn reuses call_0 before branch b's
+			// response arrives.
+			name: "branch reuses an ID before the other branch's response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("cA", "inv0", 2, "call_0"), "fan.a", ""),
+				onScope(callEvent("cB", "inv0", 3, "call_0"), "fan.b", ""),
+				onScope(modelTextEvent("nX", "inv0", 3, "x"), "fan.x", ""),
+				onScope(responseEvent("rA", "inv0", 4, "call_0"), "fan.a", ""),
+				onScope(callEvent("cA2", "inv0", 5, "call_0"), "fan.a", ""),
+				onScope(responseEvent("rB", "inv0", 6, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rA2", "inv0", 7, "call_0"), "fan.a", ""),
+				onScope(modelTextEvent("aA", "inv0", 8, "aA"), "fan.a", ""),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"aA"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "cB", "nX", "rA", "cA2", "rB", "rA2"},
+		},
+		{
+			// A graph workflow's input request is stamped with the node's
+			// branch and answered on the root's branch "". No scoped summary
+			// holds both, so both stay raw with no tie anywhere.
+			name: "call and response on different scopes, untied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(longRunning(callEvent("c", "inv0", 2, "req_1")), "wf@1", ""),
+				responseEvent("r", "inv0", 3, "req_1"),
+				onScope(modelTextEvent("a", "inv0", 4, "done"), "wf@1", ""),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"a"}, {"q1", "a1"}},
+			wantRaw:    []string{"c", "r"},
+		},
+		{
+			// r is already summarized. c can never join a run of its own
+			// scope, since its response is not in it, so it stays raw rather
+			// than uncovered for ever, which held every later turn raw.
+			name: "call on another scope from its already summarized response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(longRunning(callEvent("c", "inv0", 2, "req_1")), "wf@1", ""),
+				responseEvent("r", "inv0", 3, "req_1"),
+				compactionEvent("s0", 4, 1, 3, "summary of q0 and r", excl("inv0", 2)),
+				onScope(modelTextEvent("a", "inv0", 5, "done"), "wf@1", ""),
+				textEvent("q1", "inv1", 6, "q1"),
+				modelTextEvent("a1", "inv1", 7, "a1"),
+			},
+			wantChosen: [][]string{{"a"}, {"q1", "a1"}},
+			wantRaw:    []string{"c"},
+		},
+		{
+			name: "call and response on different isolation scopes, untied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("c", "inv0", 2, "t_1"), "", "task-1"),
+				responseEvent("r", "inv0", 3, "t_1"),
+				onScope(modelTextEvent("a", "inv0", 4, "done"), "", "task-1"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"a"}, {"q1", "a1"}},
+			wantRaw:    []string{"c", "r"},
+		},
+		{
+			// The cost of the invariant: which call each response answers
+			// cannot be told, so the branches' exchanges are linked across
+			// scopes and stay raw, though nothing is tied.
+			name: "parallel branches reusing an open ID, untied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("cA", "inv0", 2, "call_0"), "fan.a", ""),
+				onScope(callEvent("cB", "inv0", 3, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rA", "inv0", 4, "call_0"), "fan.a", ""),
+				onScope(responseEvent("rB", "inv0", 5, "call_0"), "fan.b", ""),
+				onScope(modelTextEvent("aA", "inv0", 6, "aA"), "fan.a", ""),
+				textEvent("q1", "inv1", 7, "q1"),
+				modelTextEvent("a1", "inv1", 8, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"aA"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "cB", "rA", "rB"},
+		},
+		{
+			// Another turn reuses the ID between a long-running call's
+			// placeholder and its final result. r answers c, not c2, so it
+			// stays raw with the tied c.
+			name: "long-running call's final result after another turn reuses the ID",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				longRunning(callEvent("c", "inv0", 2, "call_0")),
+				onScope(modelTextEvent("n0", "inv0", 2, "node"), "fan.node_a", ""),
+				responseEvent("p", "inv0", 3, "call_0"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				callEvent("c2", "inv1", 6, "call_0"),
+				responseEvent("r2", "inv1", 7, "call_0"),
+				modelTextEvent("a1", "inv1", 8, "a1"),
+				responseEvent("r", "inv2", 9, "call_0"),
+				modelTextEvent("a2", "inv2", 10, "a2"),
+				textEvent("q3", "inv3", 11, "q3"),
+				modelTextEvent("a3", "inv3", 12, "a3"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "a1"}, {"a2"}, {"q3", "a3"}},
+			wantRaw:    []string{"c", "n0", "p", "c2", "r2", "r"},
+		},
+		{
+			// pA and pB answered both calls and are already summarized, so
+			// only a link from the surplus r to the whole group they closed,
+			// not to one of its calls, keeps r raw with the tied call.
+			name: "surplus response after covered responses closed two calls, first tied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cA", "inv0", 2, "x"),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				callEvent("cB", "inv0", 3, "x"),
+				responseEvent("pA", "inv0", 4, "x"),
+				responseEvent("pB", "inv0", 5, "x"),
+				compactionEvent("s1", 6, 4, 5, "summary of pA and pB"),
+				responseEvent("r", "inv0", 7, "x"),
+				modelTextEvent("a0", "inv0", 8, "a0"),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "nX", "cB", "r"},
+		},
+		{
+			name: "surplus response after covered responses closed two calls, last tied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cA", "inv0", 2, "x"),
+				callEvent("cB", "inv0", 3, "x"),
+				onScope(modelTextEvent("nX", "inv0", 3, "x"), "fan.x", ""),
+				responseEvent("pA", "inv0", 4, "x"),
+				responseEvent("pB", "inv0", 5, "x"),
+				compactionEvent("s1", 6, 4, 5, "summary of pA and pB"),
+				responseEvent("r", "inv0", 7, "x"),
+				modelTextEvent("a0", "inv0", 8, "a0"),
+				textEvent("q1", "inv1", 9, "q1"),
+				modelTextEvent("a1", "inv1", 10, "a1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "cB", "nX", "r"},
+		},
+		{
+			// cO was never answered. A later invocation reusing its ID starts
+			// a new exchange, so cO links to r1 only and the turns after it
+			// are summarized as usual.
+			name: "unanswered call, then turns reusing its ID",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("cO", "inv0", 2, "call_0"),
+				textEvent("q1", "inv1", 3, "q1"),
+				callEvent("c1", "inv1", 4, "call_0"),
+				onScope(modelTextEvent("n1", "inv1", 4, "x"), "fan.x", ""),
+				responseEvent("r1", "inv1", 5, "call_0"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+				textEvent("q2", "inv2", 7, "q2"),
+				callEvent("c2", "inv2", 8, "call_0"),
+				responseEvent("r2", "inv2", 9, "call_0"),
+				modelTextEvent("a2", "inv2", 10, "a2"),
+				textEvent("q3", "inv3", 11, "q3"),
+				callEvent("c3", "inv3", 12, "call_0"),
+				responseEvent("r3", "inv3", 13, "call_0"),
+				modelTextEvent("a3", "inv3", 14, "a3"),
+			},
+			wantChosen: [][]string{{"q0"}, {"q1", "a1"}, {"q2", "c2", "r2", "a2"}, {"q3", "c3", "r3", "a3"}},
+			wantRaw:    []string{"cO", "c1", "n1", "r1"},
+		},
+		{
+			// The documented exception: no response can be matched to a call
+			// with no ID, so its response is summarized while it stays raw.
+			name: "tied call with no ID",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c", "inv0", 2, ""),
+				onScope(modelTextEvent("n0", "inv0", 2, "node"), "fan.node_a", ""),
+				responseEvent("r", "inv0", 3, ""),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				textEvent("q1", "inv1", 5, "q1"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+			},
+			wantChosen: [][]string{{"q0", "r", "a0"}, {"q1", "a1"}},
+			wantRaw:    []string{"c", "n0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			chosen, raw := compactPasses(t, tt.events, 1, 0, 8)
+			if diff := cmp.Diff(tt.wantChosen, chosen); diff != "" {
+				t.Errorf("windows across passes mismatch (-want +got):\n%s", diff)
+			}
 			if diff := cmp.Diff(tt.wantRaw, raw); diff != "" {
 				t.Errorf("events left raw mismatch (-want +got):\n%s", diff)
 			}

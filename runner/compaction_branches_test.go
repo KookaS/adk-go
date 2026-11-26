@@ -414,8 +414,10 @@ func TestSlidingWindowMovesPastEventsTiedAcrossBranches(t *testing.T) {
 }
 
 // TestSlidingWindowKeepsTiedExchangesWhole pins, through Runner.Run, that a
-// tool exchange holding an event tied with another scope stays raw whole,
-// and that compaction goes on past it.
+// tool exchange holding an event no scoped summary can cover, one tied with
+// another scope or one whose partner sits on another scope, stays raw whole,
+// and that compaction goes on past it. It has a row for every shape that an
+// earlier pairing rule split.
 //
 // With parallel branches reusing one call ID while both calls are open,
 // pairing one call per response crossed the two exchanges: branch a's response
@@ -434,6 +436,10 @@ func TestSlidingWindowKeepsTiedExchangesWhole(t *testing.T) {
 	}
 	response := func(ev *session.Event, id string) *session.Event {
 		ev.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "tool"}}}}
+		return ev
+	}
+	longRunning := func(ev *session.Event) *session.Event {
+		ev.LongRunningToolIDs = []string{ev.Content.Parts[0].FunctionCall.ID}
 		return ev
 	}
 	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
@@ -471,6 +477,154 @@ func TestSlidingWindowKeepsTiedExchangesWhole(t *testing.T) {
 				}
 			},
 			wantRaw: 3,
+		},
+		{
+			// rA answers both open calls and cC reopens call_0 before rB
+			// arrives. Linking rB to cC alone left cB raw without its answer
+			// and uncovered, so every later turn made no summarizer call.
+			name: "ID reopened before a late response",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("cA", "inv0", "node_a", "fan.a", sec(2)), "call_0"),
+					call(seededEvent("cB", "inv0", "node_b", "fan.b", sec(3)), "call_0"),
+					response(seededEvent("rA", "inv0", "node_a", "fan.a", sec(4)), "call_0"),
+					call(seededEvent("cC", "inv0", "node_c", "fan.c", sec(5)), "call_0"),
+					seededEvent("nX", "inv0", "node_x", "fan.x", sec(5)),
+					response(seededEvent("rB", "inv0", "node_b", "fan.b", sec(6)), "call_0"),
+					response(seededEvent("rC", "inv0", "node_c", "fan.c", sec(7)), "call_0"),
+					seededEvent("aA", "inv0", "node_a", "fan.a", sec(8)),
+				}
+			},
+			wantRaw: 7,
+		},
+		{
+			name: "ID reopened before a late response, one scope",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("cA", "inv0", "assistant", "", sec(2)), "call_0"),
+					seededEvent("nX", "inv0", "node_x", "fan.x", sec(2)),
+					call(seededEvent("cB", "inv0", "assistant", "", sec(3)), "call_0"),
+					response(seededEvent("rA", "inv0", "assistant", "", sec(4)), "call_0"),
+					call(seededEvent("cC", "inv0", "assistant", "", sec(5)), "call_0"),
+					response(seededEvent("rB", "inv0", "assistant", "", sec(6)), "call_0"),
+					response(seededEvent("rC", "inv0", "assistant", "", sec(7)), "call_0"),
+					seededEvent("a0", "inv0", "assistant", "", sec(8)),
+				}
+			},
+			wantRaw: 7,
+		},
+		{
+			name: "branch reuses an ID before the other branch's response",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("cA", "inv0", "node_a", "fan.a", sec(2)), "call_0"),
+					call(seededEvent("cB", "inv0", "node_b", "fan.b", sec(3)), "call_0"),
+					seededEvent("nX", "inv0", "node_x", "fan.x", sec(3)),
+					response(seededEvent("rA", "inv0", "node_a", "fan.a", sec(4)), "call_0"),
+					call(seededEvent("cA2", "inv0", "node_a", "fan.a", sec(5)), "call_0"),
+					response(seededEvent("rB", "inv0", "node_b", "fan.b", sec(6)), "call_0"),
+					response(seededEvent("rA2", "inv0", "node_a", "fan.a", sec(7)), "call_0"),
+					seededEvent("aA", "inv0", "node_a", "fan.a", sec(8)),
+				}
+			},
+			wantRaw: 7,
+		},
+		{
+			// A graph workflow's input request carries the node's branch and
+			// its answer the root's branch "". Summarizing the answer alone
+			// left the request raw and uncovered, and later turns made no
+			// summarizer call.
+			name: "call and response on different scopes, untied",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					longRunning(call(seededEvent("c", "inv0", "node", "wf@1", sec(2)), "req_1")),
+					response(seededEvent("r", "inv0", "user", "", sec(3)), "req_1"),
+					seededEvent("a", "inv0", "node", "wf@1", sec(4)),
+				}
+			},
+			wantRaw: 2,
+		},
+		{
+			name: "reused call ID in a later turn",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("c0", "inv0", "assistant", "", sec(2)), "x"),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					response(seededEvent("r0", "inv0", "assistant", "", sec(3)), "x"),
+					seededEvent("q1", "inv1", "user", "", sec(4)),
+					call(seededEvent("c1", "inv1", "assistant", "", sec(5)), "x"),
+					response(seededEvent("r1", "inv1", "assistant", "", sec(6)), "x"),
+					seededEvent("a1", "inv1", "assistant", "", sec(7)),
+				}
+			},
+			wantRaw: 3,
+		},
+		{
+			name: "tied long-running call",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					longRunning(call(seededEvent("c", "inv0", "assistant", "", sec(2)), "lr")),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					response(seededEvent("p", "inv0", "assistant", "", sec(3)), "lr"),
+					seededEvent("a0", "inv0", "assistant", "", sec(4)),
+					response(seededEvent("r", "inv1", "assistant", "", sec(5)), "lr"),
+					seededEvent("a1", "inv1", "assistant", "", sec(6)),
+				}
+			},
+			wantRaw: 4,
+		},
+		{
+			name: "long-running call's final result after another turn reuses the ID",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					longRunning(call(seededEvent("c", "inv0", "assistant", "", sec(2)), "call_0")),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					response(seededEvent("p", "inv0", "assistant", "", sec(3)), "call_0"),
+					seededEvent("q1", "inv1", "user", "", sec(4)),
+					call(seededEvent("c2", "inv1", "assistant", "", sec(5)), "call_0"),
+					response(seededEvent("r2", "inv1", "assistant", "", sec(6)), "call_0"),
+					response(seededEvent("r", "inv2", "assistant", "", sec(7)), "call_0"),
+					seededEvent("a2", "inv2", "assistant", "", sec(8)),
+				}
+			},
+			wantRaw: 6,
+		},
+		{
+			name: "two open calls sharing an ID",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("c0", "inv0", "assistant", "", sec(2)), "x"),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					call(seededEvent("c1", "inv0", "assistant", "", sec(3)), "x"),
+					response(seededEvent("r", "inv0", "assistant", "", sec(4)), "x"),
+					seededEvent("a0", "inv0", "assistant", "", sec(5)),
+				}
+			},
+			wantRaw: 4,
+		},
+		{
+			// The documented exception: no response can be matched to a call
+			// with no ID, so the response is summarized and only the call and
+			// the event tied with it stay raw.
+			name: "tied call with no ID",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("c", "inv0", "assistant", "", sec(2)), ""),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					response(seededEvent("r", "inv0", "assistant", "", sec(3)), ""),
+					seededEvent("a0", "inv0", "assistant", "", sec(4)),
+				}
+			},
+			wantRaw: 2,
 		},
 	} {
 		for _, kind := range []string{"llm", "sequential"} {

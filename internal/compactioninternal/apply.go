@@ -35,7 +35,7 @@ import (
 // re-summarized ranges do not appear twice. An identical range is contained
 // only by a later compaction of the same branch and isolation scope; records
 // of different scopes over one range summarize different events and both
-// stand.
+// stand, unless the later one covers everything the earlier one covers.
 //
 // Finally, function calls that a summary swallowed but whose responses arrived
 // later are restored, so call and response stay paired.
