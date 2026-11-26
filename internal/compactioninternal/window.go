@@ -417,11 +417,13 @@ func selectSlidingWindow(events []*session.Event, interval, overlap int) []*sess
 // whose range holds an event stored after it that the window does not
 // summarize. Folding either would let the new record cover an event nothing
 // described. A summary left out stays in the prompt beside the new record and
-// is not counted against budget, since this fold cannot remove it. Events
-// inside the merged range that no seed covers, a sibling branch's turns or a
-// pending call left raw, are recorded as holes by newSummaryEvent and stay
-// raw. When it folds, window events a summary already covers, which overlap
-// pulls back, are left to that summary rather than summarized a second time.
+// is not counted against budget, since this fold cannot remove it. Events of
+// the window's isolation scope inside the merged range that no seed covers, a
+// sibling branch's turns or a pending call left raw, are recorded as holes by
+// newSummaryEvent and stay raw. Other isolation scopes' events are not, since
+// no prompt applies the record to them. When it folds, window events a summary
+// already covers, which overlap pulls back, are left to that summary rather
+// than summarized a second time.
 //
 // adk-python's sliding window never re-summarizes a summary (compaction.py,
 // the filter on events_to_compact in _run_compaction_for_sliding_window_config);

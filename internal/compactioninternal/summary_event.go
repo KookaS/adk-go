@@ -212,12 +212,22 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 		// dispatch so far.
 		//
 		// An event on another branch of the same isolation scope is still a
-		// hole, even when its own branch summarized it. A Branch "" prompt sees
-		// every branch and applies every branch's records, so without the hole
-		// this record would cover the event there and could subsume the
-		// sibling's summary of it. Those holes grow with the session: each
-		// rolling summary names every such event since its scope's first
-		// summary.
+		// hole, even when its own branch summarized it, because branch
+		// visibility is not exact and some prompt holds both this record and
+		// the event:
+		//   - a Branch "" prompt sees every branch and applies every branch's
+		//     records, so without the hole this record would cover a sibling's
+		//     event there and could subsume the sibling's summary of it;
+		//   - a record on Branch "" or another ancestor branch is applied in
+		//     every descendant's prompt, where it would cover the descendant's
+		//     own events;
+		//   - an ancestor branch's events are in this branch's prompt, where
+		//     this record would cover them.
+		// Those holes grow with the session: each rolling summary names every
+		// such event since its scope's first summary, and excludes and
+		// namesHole scan the list linearly on every prompt (coversAllOf
+		// compares two lists pairwise). Indexing the holes in a set per record
+		// would remove that cost if it shows up in multi-agent sessions.
 		if ev.IsolationScope != scope {
 			continue
 		}
