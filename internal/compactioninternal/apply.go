@@ -32,7 +32,10 @@ import (
 // its summary content, positioned at the compaction's end timestamp. Raw events
 // falling inside a surviving range are dropped. A compaction whose range
 // another compaction fully contains is discarded along with its summary, so
-// re-summarized ranges do not appear twice.
+// re-summarized ranges do not appear twice. An identical range is contained
+// only by a later compaction of the same branch and isolation scope; records
+// of different scopes over one range summarize different events and both
+// stand.
 //
 // Finally, function calls that a summary swallowed but whose responses arrived
 // later are restored, so call and response stay paired.

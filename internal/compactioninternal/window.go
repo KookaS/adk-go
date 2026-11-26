@@ -116,7 +116,8 @@ func callObligationKey(call *genai.FunctionCall, eventIndex int) string {
 // other compaction subsumes, or nil when events holds no compaction at all.
 //
 // A compaction is subsumed when another compaction fully contains its range: a
-// strictly wider range, or an identical range appearing later in the stream.
+// strictly wider range, or an identical range of the same branch and isolation
+// scope appearing later in the stream.
 //
 // Ties are broken by stream position rather than by greatest end timestamp,
 // because the summary written later saw more history and supersedes the earlier
@@ -215,7 +216,12 @@ func isSubsumedAmong(i int, self *session.Event, at []int, recs []*session.Event
 		// pinned every later window, and compaction stopped for the rest of
 		// the session. Such records are judged by coverage below like any
 		// other pair, which still lets one that does cover everything, an
-		// adk-python record mixing branches say, evict the other.
+		// adk-python record mixing branches say, evict the other when it is
+		// the later one. An earlier record like that and a later scoped one
+		// over the same range both stand, since only a later record evicts,
+		// and the scoped events are summarized twice in the prompt. No writer
+		// here produces the earlier record; a session carried over from
+		// adk-python could, and duplicated text is the visible direction.
 		if sameRange(o, rng) && sameScope(other, self) {
 			// Later wins, and the holes of every record over this interval are
 			// folded into whichever survives, so a correction cannot take its
@@ -463,11 +469,11 @@ func UncoveredEvents(sess session.Session) int {
 // uncoverableEvents returns the uncovered events selection keeps raw: those no
 // scoped summary can cover, because they share their invocation and
 // microsecond with an event of another branch or isolation scope, and, so that
-// a tool exchange is never split, the uncovered events holding the other half
-// of a call or response among them, together with every event sharing such a
-// partner's instant. The rule applies again to what that adds, so the set
-// chains through exchanges and instants until it stops growing. Events with no
-// invocation ID take part like any other.
+// no tool exchange whose call carries an ID is split, the uncovered events
+// holding a call or response paired with one of them, together with every
+// event sharing such a partner's instant. The rule applies again to what that
+// adds, so the set chains through exchanges and instants until it stops
+// growing. Events with no invocation ID take part like any other.
 //
 // A hole is keyed by invocation and timestamp, with no branch, and is matched
 // at microsecond precision. A summary of one scope names the other scope's
@@ -497,13 +503,23 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 	scopes := make(map[instant][]scopeKey)
 	uncovered := make(map[instant][]*session.Event)
 	isUncovered := make(map[*session.Event]bool)
-	// Each response is paired with the nearest earlier obligation of its ID
-	// still open, as longestSelfContainedPrefix pairs them. Pairing on the
-	// bare ID linked every exchange that reused one, so a model repeating an
-	// ID kept an unrelated turn raw along with the tied one. Responses are
-	// applied before an event's own obligations, matching it there too.
+	// A response is linked to every obligation of its ID still open, in any
+	// scope, and closes them all, the way longestSelfContainedPrefix closes
+	// an ID with one response. With none open it is linked to the call its ID
+	// last answered: a long-running tool answers once with a placeholder and
+	// again with the result. Which call a response answers cannot be told
+	// apart when an ID is reused while open, so every candidate stays raw with
+	// it, never one half of an exchange. Pairing one call per response split
+	// exchanges that way: parallel branches reusing an ID crossed their
+	// pairs, and a placeholder took the call from the final result. Closing
+	// the ID is what keeps a later turn that reuses it apart from the tied
+	// one. Responses are applied before an event's own obligations.
+	//
+	// Keyed by the bare ID, not by scope: a graph workflow's function
+	// response reaches the root on branch "", away from its call.
 	partners := make(map[*session.Event][]*session.Event)
 	open := make(map[string][]*session.Event)
+	answered := make(map[string]*session.Event)
 	// Events with no invocation ID count too. Their holes are keyed by "" and
 	// the timestamp, so they tie like any other, and one can answer a tied
 	// call.
@@ -520,14 +536,20 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 			isUncovered[ev] = true
 		}
 		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			s := open[resp.ID]
-			if len(s) == 0 {
-				continue
+			calls := open[resp.ID]
+			if len(calls) == 0 {
+				prev := answered[resp.ID]
+				if prev == nil {
+					continue
+				}
+				calls = []*session.Event{prev}
 			}
-			call := s[len(s)-1]
-			open[resp.ID] = s[:len(s)-1]
-			partners[call] = append(partners[call], ev)
-			partners[ev] = append(partners[ev], call)
+			for _, call := range calls {
+				partners[call] = append(partners[call], ev)
+				partners[ev] = append(partners[ev], call)
+			}
+			answered[resp.ID] = calls[len(calls)-1]
+			delete(open, resp.ID)
 		}
 		for _, id := range obligationIDs(ev) {
 			open[id] = append(open[id], ev)
@@ -565,7 +587,7 @@ func uncoverableEvents(events []*session.Event, cover coverIndex) map[*session.E
 // obligationIDs returns the IDs of the calls and user requests ev opens, the
 // ones a later function response answers. An ID-less call is left out.
 // Compaction never pairs one, since callObligationKey keeps it open, and
-// pairing it with the next ID-less response the way prompt assembly does would
+// pairing it with the last ID-less response the way prompt assembly does would
 // tie unrelated ID-less exchanges together and keep them raw as well.
 func obligationIDs(ev *session.Event) []string {
 	var out []string

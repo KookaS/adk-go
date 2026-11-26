@@ -175,7 +175,9 @@ type Config struct {
 	// precision, across scopes cannot be covered by a scoped summary, so they
 	// stay in the prompt uncompacted. So do the tool calls and responses
 	// paired with them and the events sharing those partners' timestamps, and
-	// in turn the partners of those, so a tool exchange is never split.
+	// in turn the partners of those, so a tool exchange is never split. A
+	// function call with no ID is the exception: no response can be matched
+	// to it, so its response may be summarized while it stays raw.
 	CompactionInterval int
 
 	// OverlapSize is how many already-compacted invocations to pull back into

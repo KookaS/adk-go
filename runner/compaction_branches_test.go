@@ -314,17 +314,20 @@ func TestSlidingWindowKeepsCompactingPastSameRangeScopes(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		kind       string
 		summarizer interface {
 			compaction.Summarizer
 			calls() int
 		}
 	}{
-		{"different text", &numberedSummarizer{}},
-		{"same text", &recordingSummarizer{summary: "summary"}},
+		{"llm different text", "llm", &numberedSummarizer{}},
+		{"llm same text", "llm", &recordingSummarizer{summary: "summary"}},
+		{"sequential different text", "sequential", &numberedSummarizer{}},
+		{"sequential same text", "sequential", &recordingSummarizer{summary: "summary"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r, svc := newPassesRunner(t, "llm", nil, &compaction.Config{CompactionInterval: 2, Summarizer: tc.summarizer})
+			r, svc := newPassesRunner(t, tc.kind, nil, &compaction.Config{CompactionInterval: 2, Summarizer: tc.summarizer})
 			base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
 			sec := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
 			seedSession(t, svc, []*session.Event{
@@ -407,5 +410,91 @@ func TestSlidingWindowMovesPastEventsTiedAcrossBranches(t *testing.T) {
 				t.Errorf("first summary covered events by %v, want only the seeded question [user]", first)
 			}
 		})
+	}
+}
+
+// TestSlidingWindowKeepsTiedExchangesWhole pins, through Runner.Run, that a
+// tool exchange holding an event tied with another scope stays raw whole,
+// and that compaction goes on past it.
+//
+// With parallel branches reusing one call ID while both calls are open,
+// pairing one call per response crossed the two exchanges: branch a's response
+// took branch b's call, so it was summarized while its own call stayed raw,
+// and branch b's call, uncovered but not kept raw, held the seeded invocation
+// new for ever. At interval 1 every window then ended there, could not
+// summarize the open call, and later turns made no summarizer call at all. A
+// response with no invocation ID that was left out of pairing was summarized
+// the same way while its tied call stayed raw.
+func TestSlidingWindowKeepsTiedExchangesWhole(t *testing.T) {
+	t.Parallel()
+
+	call := func(ev *session.Event, id string) *session.Event {
+		ev.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: id, Name: "tool"}}}}
+		return ev
+	}
+	response := func(ev *session.Event, id string) *session.Event {
+		ev.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "tool"}}}}
+		return ev
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	sec := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+	for _, tc := range []struct {
+		name string
+		seed func() []*session.Event
+		// wantRaw is the tied event and the exchanges kept raw with it.
+		wantRaw int
+	}{
+		{
+			name: "parallel branches reusing an open call ID",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("cA", "inv0", "node_a", "fan.a", sec(2)), "call_0"),
+					seededEvent("nX", "inv0", "node_x", "fan.x", sec(2)),
+					call(seededEvent("cB", "inv0", "node_b", "fan.b", sec(3)), "call_0"),
+					response(seededEvent("rA", "inv0", "node_a", "fan.a", sec(4)), "call_0"),
+					response(seededEvent("rB", "inv0", "node_b", "fan.b", sec(5)), "call_0"),
+					seededEvent("aA", "inv0", "node_a", "fan.a", sec(6)),
+				}
+			},
+			wantRaw: 5,
+		},
+		{
+			name: "response with no invocation ID",
+			seed: func() []*session.Event {
+				return []*session.Event{
+					seededEvent("q0", "inv0", "user", "", sec(1)),
+					call(seededEvent("c0", "inv0", "assistant", "", sec(2)), "call_0"),
+					seededEvent("n0", "inv0", "node_a", "fan.a", sec(2)),
+					response(seededEvent("r0", "", "assistant", "", sec(3)), "call_0"),
+					seededEvent("a0", "inv0", "assistant", "", sec(4)),
+				}
+			},
+			wantRaw: 3,
+		},
+	} {
+		for _, kind := range []string{"llm", "sequential"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				summarizer := &recordingSummarizer{summary: "summary"}
+				r, svc := newPassesRunner(t, kind, nil, &compaction.Config{CompactionInterval: 1, Summarizer: summarizer})
+				seedSession(t, svc, tc.seed())
+
+				before := 0
+				for turn := 1; turn <= 3; turn++ {
+					drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText(fmt.Sprintf("q%d", turn), genai.RoleUser), agent.RunConfig{}))
+					calls := summarizer.calls() - before
+					before = summarizer.calls()
+					raw := rawEventsIn(getSession(t, svc, "u", "s"))
+					t.Logf("turn %d: %d summarizer calls, %d raw events", turn, calls, raw)
+					if calls == 0 {
+						t.Errorf("turn %d made no summarizer call: compaction stopped", turn)
+					}
+					if raw != tc.wantRaw {
+						t.Errorf("turn %d left %d events raw, want only the %d of the tied exchanges", turn, raw, tc.wantRaw)
+					}
+				}
+			})
+		}
 	}
 }

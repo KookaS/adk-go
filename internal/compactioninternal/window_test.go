@@ -953,8 +953,9 @@ func TestApplyKeepsOneSummaryWhenARecordIsSuperseded(t *testing.T) {
 	}
 }
 
-// TestTwoRecordsOverOneRangeLeaveExactlyOne pins that an identical range never
-// ends up represented by both records or by neither.
+// TestTwoRecordsOverOneRangeLeaveExactlyOne pins that an identical range, within
+// one branch and isolation scope, never ends up represented by both records or
+// by neither.
 //
 // Deciding an identical range by hole comparison cannot work: the record with
 // more holes covers fewer events, so it never stands in for everything the
@@ -1129,6 +1130,14 @@ func withRequests(ev *session.Event, confirmation, auth string) *session.Event {
 	}
 	if auth != "" {
 		ev.Actions.RequestedAuthConfigs = map[string]toolauth.Config{auth: {}}
+	}
+	return ev
+}
+
+// longRunning marks every function call of ev as a long-running tool call.
+func longRunning(ev *session.Event) *session.Event {
+	for _, call := range utils.FunctionCalls(utils.Content(ev)) {
+		ev.LongRunningToolIDs = append(ev.LongRunningToolIDs, call.ID)
 	}
 	return ev
 }
@@ -1565,6 +1574,83 @@ func TestSlidingWindowMovesPastEventsTiedAcrossScopes(t *testing.T) {
 			},
 			wantChosen: [][]string{{"q0"}, {"q1", "c1", "r1", "a1"}, {"q2", "a2"}},
 			wantRaw:    []string{"c0", "n0", "r0"},
+		},
+		{
+			// Parallel branches reuse call_0 while both calls are open, as a
+			// provider numbering IDs per response does. Which call rA answers
+			// cannot be told, so both exchanges stay raw with the tied cA.
+			// Pairing one call per response crossed them: rA took cB, so rA
+			// was summarized while cA stayed raw, and cB, uncovered but not
+			// kept raw, pinned every later window.
+			name: "parallel branches reusing an open call ID",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				onScope(callEvent("cA", "inv0", 2, "call_0"), "fan.a", ""),
+				onScope(modelTextEvent("nX", "inv0", 2, "x"), "fan.x", ""),
+				onScope(callEvent("cB", "inv0", 3, "call_0"), "fan.b", ""),
+				onScope(responseEvent("rA", "inv0", 4, "call_0"), "fan.a", ""),
+				onScope(responseEvent("rB", "inv0", 5, "call_0"), "fan.b", ""),
+				onScope(modelTextEvent("aA", "inv0", 6, "aA"), "fan.a", ""),
+				textEvent("q1", "inv1", 7, "q1"),
+				modelTextEvent("a1", "inv1", 8, "a1"),
+			},
+			wantChosen: [][]string{{"q0"}, {"aA"}, {"q1", "a1"}},
+			wantRaw:    []string{"cA", "nX", "cB", "rA", "rB"},
+		},
+		{
+			// A long-running tool answers its call once with a placeholder and
+			// again with the result. The placeholder closing the call must not
+			// leave the result unpaired, or it is summarized while the call
+			// stays raw.
+			name: "tied long-running call keeps its final response",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				longRunning(callEvent("c", "inv0", 2, "lr")),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				responseEvent("p", "inv0", 3, "lr"),
+				modelTextEvent("a0", "inv0", 4, "a0"),
+				responseEvent("r", "inv1", 5, "lr"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+				textEvent("q2", "inv2", 7, "q2"),
+				modelTextEvent("a2", "inv2", 8, "a2"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"a1"}, {"q2", "a2"}},
+			wantRaw:    []string{"c", "n0", "p", "r"},
+		},
+		{
+			// r may answer either open call, so both stay raw with it.
+			name: "two open calls sharing an ID, the first tied",
+			events: []*session.Event{
+				textEvent("q0", "inv0", 1, "q0"),
+				callEvent("c0", "inv0", 2, "x"),
+				onScope(modelTextEvent("n0", "inv0", 2, "node a"), "fan.node_a", ""),
+				callEvent("c1", "inv0", 3, "x"),
+				responseEvent("r", "inv0", 4, "x"),
+				modelTextEvent("a0", "inv0", 5, "a0"),
+				textEvent("q1", "inv1", 6, "q1"),
+				modelTextEvent("a1", "inv1", 7, "a1"),
+			},
+			wantChosen: [][]string{{"q0", "a0"}, {"q1", "a1"}},
+			wantRaw:    []string{"c0", "n0", "c1", "r"},
+		},
+		{
+			// r is c's partner but already summarized, so c's tie keeps
+			// nothing at r's instant raw: u, appended there after the summary,
+			// is summarized as usual.
+			name: "covered partner of a tied call",
+			events: []*session.Event{
+				textEvent("qA", "invA", 1, "qA"),
+				compactionEvent("s0", 2, 1, 1, "summary of invA"),
+				callEvent("c", "inv0", 2, "x"),
+				onScope(modelTextEvent("n", "inv0", 2, "node a"), "fan.node_a", ""),
+				textEvent("q1", "inv1", 4, "q1"),
+				responseEvent("r", "", 5, "x"),
+				compactionEvent("s1", 6, 5, 5, "summary of r"),
+				modelTextEvent("u", "", 5, "u"),
+				modelTextEvent("a1", "inv1", 6, "a1"),
+			},
+			wantChosen: [][]string{{"q1", "r", "u", "a1"}},
+			wantRaw:    []string{"c", "n"},
 		},
 	}
 	for _, tt := range tests {
