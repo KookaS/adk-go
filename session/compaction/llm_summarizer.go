@@ -739,16 +739,36 @@ func (s *LLMSummarizer) GetGoogleLLMVariant() genai.Backend {
 //
 // formatEvents writes "author: value" and strings.Join adds a newline, so the
 // longest author in the window bounds the wrapper for every line in it. A
-// previous summary is left out: it is never cut and its whole line is charged
-// separately, so counting its author would shrink every other part's room for
-// a wrapper none of them carries.
+// previous summary's author counts only when the summary renders a line the
+// cap cuts: its text lines are never cut and are charged whole separately, but
+// a function call or placeholder on it is cut like any other part and carries
+// its author, so leaving that author out made the cap too large and the shrunk
+// window overshoot the budget.
 func (s *LLMSummarizer) perPartOverhead(events []*session.Event) int {
 	longest := 0
 	for _, ev := range events {
-		if ev != nil && ev.Actions.Compaction == nil && len(ev.Author) > longest {
+		if ev == nil || len(ev.Author) <= longest {
+			continue
+		}
+		if ev.Actions.Compaction == nil || rendersCutLine(ev) {
 			longest = len(ev.Author)
 		}
 	}
 	// author + ": " + "\n", then the room truncateTo's own suffix needs.
 	return longest + 3 + truncationSuffixBudget
+}
+
+// rendersCutLine reports whether a previous summary renders a line under its
+// author that the per-part cap cuts.
+func rendersCutLine(ev *session.Event) bool {
+	content := utils.Content(ev)
+	if content == nil {
+		return false
+	}
+	for _, p := range content.Parts {
+		if p != nil && (p.FunctionCall != nil || placeholderKind(p) != "") {
+			return true
+		}
+	}
+	return false
 }

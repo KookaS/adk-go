@@ -1197,6 +1197,10 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 		// thought is reasoning stored on the previous summary. It is never
 		// rendered, so it must not cost anything either.
 		thought string
+		// seed, when set, replaces the previous summary, and budget then is
+		// the whole budget rather than what is left beyond the summary.
+		seed   *session.Event
+		budget int
 	}{
 		{name: "five turns share what is left", left: 500, turns: 5},
 		{
@@ -1216,17 +1220,49 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 			turns:   1,
 			thought: strings.Repeat("r", 500),
 		},
+		{
+			// The summary's function call is cut at the per-part cap and
+			// written under its 20-character author, so that author bounds
+			// the wrapper. Leaving it out sizes the cap for the 4-character
+			// user label and the shrunk window overshoots.
+			name: "a function call on the summary is charged for its author",
+			seed: func() *session.Event {
+				ev := previousSummary("FACT-1")
+				ev.Author = strings.Repeat("a", 20)
+				ev.LLMResponse.Content.Parts = append(ev.LLMResponse.Content.Parts, &genai.Part{
+					FunctionCall: &genai.FunctionCall{Name: "f", Args: map[string]any{"k": strings.Repeat("x", 1000)}},
+				})
+				return ev
+			}(),
+			budget: 329,
+			turns:  2,
+		},
+		{
+			// The summary's placeholder is the only part the cap cuts, and
+			// it is written under the summary's author.
+			name: "an attachment on the summary is charged for its author",
+			seed: func() *session.Event {
+				ev := previousSummary("FACT-1")
+				ev.LLMResponse.Content.Parts = append(ev.LLMResponse.Content.Parts, &genai.Part{
+					InlineData: &genai.Blob{MIMEType: strings.Repeat("m", 10000)},
+				})
+				return ev
+			}(),
+			budget: 55,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			budget := summaryCost + tt.left
+			budget, want, prev := summaryCost+tt.left, summary, previousSummary(summary)
+			if tt.seed != nil {
+				budget, want, prev = tt.budget, "FACT-1", tt.seed
+			}
 			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: &partialModel{}, MaxTranscriptChars: budget})
 			if err != nil {
 				t.Fatalf("NewLLMSummarizer() error = %v", err)
 			}
-			prev := previousSummary(summary)
 			if tt.thought != "" {
 				prev.LLMResponse.Content = &genai.Content{Role: "model", Parts: []*genai.Part{
 					{Text: tt.thought, Thought: true},
@@ -1242,7 +1278,7 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 			if err != nil {
 				t.Fatalf("renderTranscript() = %v, want the other parts shrunk around the previous summary", err)
 			}
-			if !strings.Contains(got, summary) {
+			if !strings.Contains(got, want) {
 				t.Errorf("the shrink pass cut the previous summary: its tail is missing from the transcript")
 			}
 			if n := utf8.RuneCountInString(got); n > budget {
@@ -1275,8 +1311,9 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 		}
 		return events
 	}
-	// modelTurns are authored like the seed, so the per-part overhead is the
-	// same with the summary as without it.
+	// modelTurns carry a five-character author, so the per-part overhead is
+	// 5 + 3 + 32 = 40 characters: exactly 400/10, where a four-character user
+	// label would leave each of ten parts a character of room.
 	modelTurns := func(n, size int) []*session.Event {
 		var events []*session.Event
 		for i := range n {
