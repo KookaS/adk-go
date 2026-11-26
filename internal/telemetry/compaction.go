@@ -57,6 +57,7 @@ var (
 	genAICompactionInterval       = attribute.Key("gen_ai.compaction.compaction_interval")
 	genAICompactionOverlapSize    = attribute.Key("gen_ai.compaction.overlap_size")
 	genAICompactionDeclined       = attribute.Key("gen_ai.compaction.declined")
+	genAICompactionRollUpSkipped  = attribute.Key("gen_ai.compaction.roll_up_skipped")
 	genAICompactionResultEventID  = attribute.Key("gen_ai.compaction.result_event_id")
 	genAICompactionStartTimestamp = attribute.Key("gen_ai.compaction.start_timestamp")
 	genAICompactionEndTimestamp   = attribute.Key("gen_ai.compaction.end_timestamp")
@@ -238,6 +239,21 @@ func TraceCompactionDeclined(ctx context.Context, params StartCompactEventsSpanP
 	_, span := StartCompactEventsSpan(ctx, params)
 	span.SetAttributes(genAICompactionDeclined.String(reason))
 	span.End()
+}
+
+// TraceCompactionRollUpSkipped records on span that the summarizer refused a
+// sliding window's roll-up of earlier summaries, with reason, and that the
+// window was summarized again without them, as eventCount events.
+//
+// The summaries left out stay in the prompt, except one the window re-reads
+// whole, so the bound MaxSummaryTokens sets lapses until the summarizer's
+// transcript limit is raised, and the attribute is how that shows in a trace.
+// Like the decline attribute, it has no counterpart in the reference
+// implementation.
+func TraceCompactionRollUpSkipped(span trace.Span, eventCount int, reason error) {
+	span.SetAttributes(
+		genAICompactionRollUpSkipped.String(reason.Error()),
+		genAICompactionEventCount.Int(eventCount))
 }
 
 // recordCompactionUsage puts a summarizer's token usage on span.

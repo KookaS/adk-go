@@ -158,7 +158,7 @@ func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, nil
 	}
 
-	summary, finish, err := summarizeTraced(ctx, cfg, sess, scope.InvocationID, telemetry.CompactionTriggerTokenThreshold, window)
+	summary, finish, err := summarizeTraced(ctx, cfg, sess, scope.InvocationID, telemetry.CompactionTriggerTokenThreshold, window, nil)
 	if err != nil {
 		// The gate is closed here rather than on the Finish callback, because
 		// the caller never gets one: this path returns noop. Closing it only in

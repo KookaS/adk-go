@@ -29,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/transcriptfit"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -600,6 +601,88 @@ func TestSummarizeEventsRefusesAnOversizedTranscript(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "smaller window") {
 		t.Errorf("error %q does not point at the remedy", err)
+	}
+	if !errors.Is(err, transcriptfit.ErrTooLarge) {
+		t.Errorf("error %q does not wrap transcriptfit.ErrTooLarge", err)
+	}
+}
+
+// TestTranscriptRefusalsKeepTheirReleasedText pins the text of each refusal of
+// an oversized transcript, word for word. The text has been released, and a
+// caller outside this module has no sentinel it can import, so matching on the
+// text is all it can do. The internal sentinel the sliding window retries on
+// must be detectable with errors.Is without changing that text.
+func TestTranscriptRefusalsKeepTheirReleasedText(t *testing.T) {
+	t.Parallel()
+
+	turns := func(n, size int) []*session.Event {
+		var events []*session.Event
+		for i := range n {
+			events = append(events, textEvent(fmt.Sprintf("u%d", i), "inv2", i+2, strings.Repeat("y", size)))
+		}
+		return events
+	}
+	tests := []struct {
+		name    string
+		budget  int
+		summary string
+		turns   []*session.Event
+		want    string
+	}{
+		{
+			name:    "a summary over the budget on its own",
+			budget:  1000,
+			summary: strings.Repeat("s", 1500),
+			turns:   turns(1, 13),
+			want:    "rendered transcript is 1527 characters, over the 1000 limit, for a window of 2 events; a previous summary, which is never truncated, is 1507 characters on its own: raise MaxTranscriptChars",
+		},
+		{
+			name:    "a summary that leaves the other parts too little",
+			budget:  239,
+			summary: "FACT-1 noted",
+			turns:   turns(30, 1),
+			want:    "rendered transcript is 259 characters, over the 239 limit, for a window of 31 events; a previous summary, which is never truncated, takes 19 characters and leaves 220 for the other 30 parts: raise MaxTranscriptChars",
+		},
+		{
+			name:    "a window with a summary that is not to blame",
+			budget:  2000,
+			summary: "FACT-1 noted",
+			turns:   turns(60, 100),
+			want:    "rendered transcript is 6439 characters, over the 2000 limit, for a window of 61 events that includes a previous summary, which is never truncated: raise MaxTranscriptChars",
+		},
+		{
+			name:   "a window without a summary",
+			budget: 2000,
+			turns:  turns(60, 100),
+			want:   "rendered transcript is 6419 characters, over the 2000 limit, for a window of 60 events: compact a smaller window",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m, MaxTranscriptChars: tt.budget})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+			events := tt.turns
+			if tt.summary != "" {
+				events = append([]*session.Event{previousSummary(tt.summary)}, events...)
+			}
+
+			_, err = s.SummarizeEvents(t.Context(), events)
+
+			if err == nil {
+				t.Fatal("SummarizeEvents() error = nil, want a refusal")
+			}
+			if err.Error() != tt.want {
+				t.Errorf("SummarizeEvents() error =\n%s\nwant the released text\n%s", err, tt.want)
+			}
+			if !errors.Is(err, transcriptfit.ErrTooLarge) {
+				t.Errorf("SummarizeEvents() error %q does not wrap transcriptfit.ErrTooLarge", err)
+			}
+		})
 	}
 }
 
@@ -1506,6 +1589,9 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "FACT-1") {
 				t.Errorf("error %q carries the previous summary's text", err)
+			}
+			if !errors.Is(err, transcriptfit.ErrTooLarge) {
+				t.Errorf("error %q does not wrap transcriptfit.ErrTooLarge", err)
 			}
 			if len(m.requests) != 0 {
 				t.Errorf("the model was called %d times, want 0", len(m.requests))

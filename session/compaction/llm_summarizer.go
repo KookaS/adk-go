@@ -26,6 +26,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/transcriptfit"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -654,16 +655,16 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 	rendered := max(summary-1, 0)
 	switch {
 	case rendered > s.maxTranscriptChars:
-		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, is %d characters on its own: raise MaxTranscriptChars",
+		return "", transcriptfit.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, is %d characters on its own: raise MaxTranscriptChars",
 			size, s.maxTranscriptChars, len(events), rendered)
 	case summary > 0 && others > 0 && ((s.maxTranscriptChars-summary)/others <= overhead && s.maxTranscriptChars/others > overhead || unshrunk-summary <= s.maxTranscriptChars):
-		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, takes %d characters and leaves %d for the other %d parts: raise MaxTranscriptChars",
+		return "", transcriptfit.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events; a previous summary, which is never truncated, takes %d characters and leaves %d for the other %d parts: raise MaxTranscriptChars",
 			size, s.maxTranscriptChars, len(events), rendered, s.maxTranscriptChars-rendered, others)
 	case summary > 0:
-		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events that includes a previous summary, which is never truncated: raise MaxTranscriptChars",
+		return "", transcriptfit.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events that includes a previous summary, which is never truncated: raise MaxTranscriptChars",
 			size, s.maxTranscriptChars, len(events))
 	}
-	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
+	return "", transcriptfit.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
 		size, s.maxTranscriptChars, len(events))
 }
 
