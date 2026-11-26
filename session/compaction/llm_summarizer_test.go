@@ -1206,6 +1206,14 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 	}{
 		{name: "five turns share what is left", left: 500, turns: 5},
 		{
+			// One character of room per turn beyond the 39 a user line needs.
+			// Charging these lines for the summary's longer "model" label
+			// leaves no per-part cap at all and the window is refused.
+			name:  "user turns are not charged for the summary's author",
+			left:  400,
+			turns: 10,
+		},
+		{
 			// Room for one shrunk line and no more. Counting the summary among
 			// the parts that share the remainder, or charging for its thought,
 			// leaves no per-part cap at all and the window is refused.
@@ -1256,7 +1264,8 @@ func TestShrinkPassKeepsAPreviousSummaryWhole(t *testing.T) {
 //
 // Cutting it would lose its tail for good, which is the defect the summary
 // exemption exists to stop, so the window is refused instead and the error
-// says the summary is why. The rolling summary already stored stays in force.
+// says whether the summary is why. The rolling summary already stored stays in
+// force.
 //
 // Every case tells the caller to raise the cap, since tail retention seeds every
 // window with the same summary and a smaller window is not on offer. The error
@@ -1340,13 +1349,14 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			want:    []string{"takes 9014 characters and leaves 986 for the other 30 parts"},
 		},
 		{
-			// The summary leaves each of 10 turns exactly the 40 characters of
-			// label and truncation note it needs, so the shrink pass has no
-			// room for any text, while the whole budget would have left 100.
+			// The summary leaves each of 10 model turns exactly the 40
+			// characters of label and truncation note it needs, so the shrink
+			// pass has no room for any text, while the whole budget would have
+			// left 100.
 			name:    "the summary leaves exactly the per-part overhead",
 			budget:  1000,
 			summary: strings.Repeat("s", 570) + " Durable facts: FACT-1",
-			turns:   turns(10, 200),
+			turns:   modelTurns(10, 200),
 			want:    []string{"takes 599 characters and leaves 401 for the other 10 parts"},
 		},
 		{
@@ -1385,7 +1395,7 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			// ordinary caps they are over the budget on their own.
 			name:    "tool lines over the budget at their ordinary caps do not blame a long summary",
 			budget:  2000,
-			summary: strings.Repeat("s", 500),
+			summary: strings.Repeat("s", 478) + " Durable facts: FACT-1",
 			turns:   toolTurns(20, 500),
 			want:    []string{"includes a previous summary"},
 			absent:  []string{"takes", "on its own"},
