@@ -1272,6 +1272,15 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 		}
 		return events
 	}
+	// modelTurns are authored like the seed, so the per-part overhead is the
+	// same with the summary as without it.
+	modelTurns := func(n, size int) []*session.Event {
+		var events []*session.Event
+		for i := range n {
+			events = append(events, modelTextEvent(fmt.Sprintf("m%d", i), "inv2", i+2, strings.Repeat("y", size)))
+		}
+		return events
+	}
 	toolTurns := func(n, size int) []*session.Event {
 		var events []*session.Event
 		for i := range n {
@@ -1360,12 +1369,23 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			want:    []string{"takes 19 characters and leaves 220 for the other 30 parts"},
 		},
 		{
-			// The whole budget leaves the same per-part room the remainder does,
-			// so the summary is not why the window does not fit: the tool lines
-			// render longer than the shrink pass allows for.
+			// The whole budget and the remainder both leave each part more room
+			// than its overhead, so the summary is not why the window does not
+			// fit: the tool lines render longer than the shrink pass allows for.
 			name:    "a refusal the summary did not cause does not blame it",
 			budget:  2000,
 			summary: "FACT-1 noted",
+			turns:   toolTurns(20, 500),
+			want:    []string{"includes a previous summary"},
+			absent:  []string{"takes", "on its own"},
+		},
+		{
+			// The same tool lines with a longer summary. Shrunk harder to make
+			// room for it, they fit with the summary taken off, but at their
+			// ordinary caps they are over the budget on their own.
+			name:    "tool lines over the budget at their ordinary caps do not blame a long summary",
+			budget:  2000,
+			summary: strings.Repeat("s", 500),
 			turns:   toolTurns(20, 500),
 			want:    []string{"includes a previous summary"},
 			absent:  []string{"takes", "on its own"},
@@ -1388,7 +1408,7 @@ func TestPreviousSummaryOverTheBudgetIsRefusedNotCut(t *testing.T) {
 			name:    "the whole budget leaves exactly the per-part overhead",
 			budget:  400,
 			summary: "FACT-1 noted",
-			turns:   turns(10, 100),
+			turns:   modelTurns(10, 100),
 			want:    []string{"includes a previous summary"},
 			absent:  []string{"takes", "on its own"},
 		},
