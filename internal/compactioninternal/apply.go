@@ -364,7 +364,8 @@ func recoverCompactedFunctionCalls(events, sourceEvents []*session.Event) []*ses
 // RangeRaced reports whether the session gained an event inside summary's range
 // while the summary was being produced.
 //
-// Both a competing compaction and an ordinary turn count.
+// Both a competing compaction and an ordinary turn count, in the summary's own
+// isolation scope.
 //
 // A summary records the holes inside its range, and that list is computed from
 // what the framework could see when the summary was built. An event a
@@ -434,6 +435,14 @@ func RangeRacedSince(latest session.Session, known map[string]struct{}, summary 
 		// tail retention, which bounds growth, could never
 		// store anything at all. Silently.
 		if _, seen := known[refKey(ev)]; seen {
+			continue
+		}
+		// Another isolation scope's events and records never share a prompt
+		// with this summary, which neither covers nor names those events. A
+		// rolled-up range spans from its scope's first summary, so counting
+		// them discarded a paid-for summary whenever another scope compacted
+		// or spoke during the call.
+		if ev.IsolationScope != summary.IsolationScope {
 			continue
 		}
 		if hasCompaction(ev) {
@@ -834,6 +843,12 @@ func RepairAfterAppend(stored *session.Event, known map[string]struct{}, latest 
 	seen := make(map[string]struct{})
 	for _, ev := range collect(latest) {
 		if ev == nil || hasCompaction(ev) {
+			continue
+		}
+		// Another isolation scope's straggler never shares a prompt with the
+		// record, so it is not covered and needs no hole, as in
+		// newSummaryEvent.
+		if ev.IsolationScope != stored.IsolationScope {
 			continue
 		}
 		if !inRange(ev, rng) || excludes(rng, ev) {

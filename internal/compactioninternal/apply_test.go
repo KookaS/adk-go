@@ -772,6 +772,88 @@ func TestRepairAfterAppendRescuesAStragglerFromThePrompt(t *testing.T) {
 	}
 }
 
+// TestRaceAndRepairIgnoreOtherIsolationScopes: a task's event and a task's
+// compaction land inside the root summary's range during the call. Neither
+// shares a prompt with the root record, so the summary is not discarded and
+// needs no correction, while a root-scope racer still is caught.
+func TestRaceAndRepairIgnoreOtherIsolationScopes(t *testing.T) {
+	t.Parallel()
+
+	inTask := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task"
+		return ev
+	}
+	before := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		modelTextEvent("b", "inv1", 4, "a1"),
+	}
+	known := KnownEventIDs(&staticSession{events: before})
+	summary := compactionEvent("s1", 9, 1, 4, "summary of the turn")
+
+	taskEvent := inTask(textEvent("x", "invx", 2, "task turn"))
+	taskRecord := inTask(compactionEvent("sx", 8, 2, 3, "task summary"))
+	latest := &staticSession{events: []*session.Event{before[0], taskEvent, before[1], taskRecord}}
+	if RangeRacedSince(latest, known, summary) {
+		t.Error("RangeRacedSince() = true, want false: only another isolation scope landed inside the range")
+	}
+
+	stored := &staticSession{events: []*session.Event{before[0], taskEvent, before[1], taskRecord, summary}}
+	if r := RepairAfterAppend(summary, known, stored); r != nil {
+		t.Errorf("RepairAfterAppend() names holes %v, want nil: the straggler is in another isolation scope", r.Actions.Compaction.ExcludedEvents)
+	}
+
+	withRacer := &staticSession{events: append(slices.Clone(latest.events), textEvent("y", "inv2", 3, "root racer"))}
+	if !RangeRacedSince(withRacer, known, summary) {
+		t.Error("RangeRacedSince() = false, want true: a root-scope event landed inside the range")
+	}
+}
+
+// TestRaceAndRepairInATaskScope is the same check from a task-scoped summary:
+// the root's event and compaction inside its range are ignored, while a task
+// racer is still caught and a task straggler still gets a hole. A check that
+// compared scopes against the root rather than the summary's own would pass
+// the root-scoped test above and disable both for every task summary.
+func TestRaceAndRepairInATaskScope(t *testing.T) {
+	t.Parallel()
+
+	inTask := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "task"
+		return ev
+	}
+	before := []*session.Event{
+		inTask(textEvent("a", "inv1", 1, "q1")),
+		inTask(modelTextEvent("b", "inv1", 4, "a1")),
+	}
+	known := KnownEventIDs(&staticSession{events: before})
+	summary := inTask(compactionEvent("s1", 9, 1, 4, "summary of the turn"))
+
+	rootEvent := textEvent("x", "invx", 2, "root turn")
+	rootRecord := compactionEvent("sx", 8, 2, 3, "root summary")
+	latest := &staticSession{events: []*session.Event{before[0], rootEvent, before[1], rootRecord}}
+	if RangeRacedSince(latest, known, summary) {
+		t.Error("RangeRacedSince() = true, want false: only the root scope landed inside the task summary's range")
+	}
+	stored := &staticSession{events: []*session.Event{before[0], rootEvent, before[1], rootRecord, summary}}
+	if r := RepairAfterAppend(summary, known, stored); r != nil {
+		t.Errorf("RepairAfterAppend() names holes %v, want nil: the straggler is in the root scope", r.Actions.Compaction.ExcludedEvents)
+	}
+
+	racer := inTask(textEvent("y", "inv2", 3, "task racer"))
+	withRacer := &staticSession{events: append(slices.Clone(latest.events), racer)}
+	if !RangeRacedSince(withRacer, known, summary) {
+		t.Error("RangeRacedSince() = false, want true: a task event landed inside the task summary's range")
+	}
+	stored = &staticSession{events: []*session.Event{before[0], rootEvent, racer, before[1], rootRecord, summary}}
+	r := RepairAfterAppend(summary, known, stored)
+	if r == nil {
+		t.Fatal("RepairAfterAppend() = nil, want a correction naming the task straggler")
+	}
+	want := []session.EventRef{{InvocationID: "inv2", Timestamp: racer.Timestamp}}
+	if diff := cmp.Diff(want, r.Actions.Compaction.ExcludedEvents); diff != "" {
+		t.Errorf("RepairAfterAppend() holes mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestTwoCorrectionsKeepBothStragglers pins that records over one range are
 // treated as corrections of each other rather than rivals.
 //
