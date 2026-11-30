@@ -29,6 +29,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -57,12 +58,12 @@ func (m *anthropicModel) buildMessageParams(
 		return anthropic.MessageNewParams{}, nil, false, err
 	}
 
-	messages, err := m.buildMessages(ctx, modelID, req.Contents)
+	messages, cacheEnd, err := m.buildMessages(ctx, modelID, req.Contents)
 	if err != nil {
 		return anthropic.MessageNewParams{}, nil, false, err
 	}
 
-	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools)
+	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools, cacheEnd)
 
 	outputConfig, unwrapOutput, err := buildOutputConfigParam(m.effort, req.Config)
 	if err != nil {
@@ -140,23 +141,28 @@ func toClaudeRole(role string) anthropic.MessageParamRole {
 	}
 }
 
+// buildMessages converts contents to messages. It also returns where the
+// cached prefix must end: the first block of a request-only content inserted by
+// the flow (see [dynamicinstruction.IsInserted]), or past the last message when
+// there is none.
 func (m *anthropicModel) buildMessages(
 	ctx context.Context,
 	modelID string,
 	contents []*genai.Content,
-) ([]anthropic.MessageParam, error) {
+) ([]anthropic.MessageParam, blockPos, error) {
 	if len(contents) == 0 {
-		return nil, fmt.Errorf("%w: contents must not be empty", ErrNoContent)
+		return nil, blockPos{}, fmt.Errorf("%w: contents must not be empty", ErrNoContent)
 	}
 
 	// Find the index of the newest (last) entry in contents.
 	newestIdx := len(contents) - 1
 	if contents[newestIdx] == nil || len(contents[newestIdx].Parts) == 0 {
-		return nil, fmt.Errorf("%w: newest message in contents is empty", ErrNoContent)
+		return nil, blockPos{}, fmt.Errorf("%w: newest message in contents is empty", ErrNoContent)
 	}
 
 	sanitizer := newToolUseIDSanitizer()
 	var messages []anthropic.MessageParam
+	var cacheEnd *blockPos
 
 	for i, content := range contents {
 		if content == nil || len(content.Parts) == 0 {
@@ -172,9 +178,9 @@ func (m *anthropicModel) buildMessages(
 		if len(blocks) == 0 {
 			if i == newestIdx {
 				if len(droppedReasons) > 0 {
-					return nil, fmt.Errorf("%w: %w: newest message has no sendable content after skipping unsupported parts (%s)", ErrNoContent, ErrUnsupportedContent, strings.Join(droppedReasons, ", "))
+					return nil, blockPos{}, fmt.Errorf("%w: %w: newest message has no sendable content after skipping unsupported parts (%s)", ErrNoContent, ErrUnsupportedContent, strings.Join(droppedReasons, ", "))
 				}
-				return nil, fmt.Errorf("%w: newest message has no sendable content", ErrNoContent)
+				return nil, blockPos{}, fmt.Errorf("%w: newest message has no sendable content", ErrNoContent)
 			}
 			continue
 		}
@@ -185,7 +191,14 @@ func (m *anthropicModel) buildMessages(
 
 		// Coalesce adjacent messages with the same role so conversation turns
 		// strictly alternate between user and assistant.
-		if len(messages) > 0 && messages[len(messages)-1].Role == role {
+		merge := len(messages) > 0 && messages[len(messages)-1].Role == role
+		if cacheEnd == nil && dynamicinstruction.IsInserted(ctx, content) {
+			cacheEnd = &blockPos{message: len(messages)}
+			if merge {
+				cacheEnd = &blockPos{message: len(messages) - 1, block: len(messages[len(messages)-1].Content)}
+			}
+		}
+		if merge {
 			merged := append(messages[len(messages)-1].Content, blocks...)
 			if role == anthropic.MessageParamRoleAssistant {
 				merged = orderAssistantBlocks(merged)
@@ -200,10 +213,12 @@ func (m *anthropicModel) buildMessages(
 	}
 
 	if len(messages) == 0 {
-		return nil, fmt.Errorf("%w: no sendable messages in request", ErrNoContent)
+		return nil, blockPos{}, fmt.Errorf("%w: no sendable messages in request", ErrNoContent)
 	}
-
-	return messages, nil
+	if cacheEnd == nil {
+		return messages, blockPos{message: len(messages)}, nil
+	}
+	return messages, *cacheEnd, nil
 }
 
 // orderAssistantBlocks places thinking and redacted_thinking blocks before

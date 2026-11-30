@@ -41,6 +41,7 @@ import (
 type (
 	routingKey   struct{}
 	collectorKey struct{}
+	insertedKey  struct{}
 )
 
 // WithRouting returns a copy of ctx that enables routing for the model
@@ -55,21 +56,41 @@ func RoutingEnabled(ctx context.Context) bool {
 	return on
 }
 
-// Collector gathers the text tools contribute to one request. Obtain one from
-// [NewCollector]. A Collector is not safe for concurrent use, matching the
+// Collector gathers the text tools contribute to one request. The zero value
+// is ready to use. A Collector is not safe for concurrent use, matching the
 // sequential order in which tools process a request.
 type Collector struct {
 	instructions []string
 	contexts     []string
+	inserted     []*genai.Content
 }
 
-// NewCollector returns a copy of ctx carrying a new Collector, and the
-// Collector. [AppendInstruction] and [AppendContext] calls made with the
-// returned context, or a context derived from it, queue their text on the
-// Collector instead of writing to the request.
-func NewCollector(ctx context.Context) (context.Context, *Collector) {
-	c := &Collector{}
-	return context.WithValue(ctx, collectorKey{}, c), c
+// Attach returns a copy of ctx carrying c. [AppendInstruction] and
+// [AppendContext] calls made with the returned context, or a context derived
+// from it, queue their text on c instead of writing to the request.
+func (c *Collector) Attach(ctx context.Context) context.Context {
+	return context.WithValue(ctx, collectorKey{}, c)
+}
+
+// Inserted reports whether [Collector.Finalize] inserted any contents. It is
+// false for a nil Collector.
+func (c *Collector) Inserted() bool {
+	return c != nil && len(c.inserted) > 0
+}
+
+// WithInserted returns a copy of ctx that records the contents c inserted, so
+// that a model can tell them apart with [IsInserted].
+func (c *Collector) WithInserted(ctx context.Context) context.Context {
+	return context.WithValue(ctx, insertedKey{}, slices.Clone(c.inserted))
+}
+
+// IsInserted reports whether content is one of the request-only contents
+// [Collector.Finalize] inserted, as recorded on ctx by
+// [Collector.WithInserted]. It compares pointers, so a copy of the content made
+// after Finalize, for example by a callback, is not recognized.
+func IsInserted(ctx context.Context, content *genai.Content) bool {
+	inserted, _ := ctx.Value(insertedKey{}).([]*genai.Content)
+	return content != nil && slices.Contains(inserted, content)
 }
 
 func collectorFrom(ctx context.Context) *Collector {
@@ -120,6 +141,7 @@ func (c *Collector) Finalize(req *model.LLMRequest) {
 	}
 	at := insertIndex(req.Contents)
 	req.Contents = append(req.Contents[:at:at], append(inserted, req.Contents[at:]...)...)
+	c.inserted = append(c.inserted, inserted...)
 	c.instructions, c.contexts = nil, nil
 }
 

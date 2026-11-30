@@ -536,7 +536,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// A live session sends the system instruction once per connection and
 		// does not resend history on resumption, so tool text stays in the
 		// system instruction there, as in adk-python.
-		for ev, err := range f.preprocessRouting(ctx, nreq, false) {
+		for ev, err := range f.preprocessRouting(ctx, nreq, nil) {
 			if err != nil {
 				sess.pushError(err)
 				return
@@ -958,7 +958,8 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 
 		// Preprocess before calling the LLM.
 		preprocessYieldedFinalResponse := false
-		for ev, err := range f.preprocess(ctx, req) {
+		collector := routingCollector(ctx)
+		for ev, err := range f.preprocessRouting(ctx, req, collector) {
 			if err != nil {
 				yield(nil, err)
 				return
@@ -985,7 +986,13 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 		stateDelta := make(map[string]any)
 		artifactDelta := make(map[string]int64)
 		// Calls the LLM.
-		for resp, err := range f.callLLM(ctx, req, stateDelta, artifactDelta) {
+		// The model learns which contents are request-only, so that a prompt
+		// cache breakpoint can stay in front of them.
+		llmCtx := ctx
+		if collector.Inserted() {
+			llmCtx = ctx.WithContext(collector.WithInserted(ctx))
+		}
+		for resp, err := range f.callLLM(llmCtx, req, stateDelta, artifactDelta) {
 			if err != nil {
 				yield(nil, err)
 				return
@@ -1094,14 +1101,23 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 }
 
 func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) iter.Seq2[*session.Event, error] {
-	return f.preprocessRouting(ctx, req, dynamicinstruction.RoutingEnabled(ctx))
+	return f.preprocessRouting(ctx, req, routingCollector(ctx))
+}
+
+// routingCollector returns a collector for the tools' per-turn text when ctx
+// enables routing, and nil otherwise.
+func routingCollector(ctx context.Context) *dynamicinstruction.Collector {
+	if !dynamicinstruction.RoutingEnabled(ctx) {
+		return nil
+	}
+	return &dynamicinstruction.Collector{}
 }
 
 // preprocessRouting is preprocess with the routing of tools' per-turn text
-// decided by the caller. When route is true, that text reaches req as user
-// contents placed by [dynamicinstruction.Collector.Finalize] rather than in the
-// system instruction.
-func (f *Flow) preprocessRouting(ctx agent.InvocationContext, req *model.LLMRequest, route bool) iter.Seq2[*session.Event, error] {
+// decided by the caller. With a non-nil collector, that text reaches req as
+// user contents placed by [dynamicinstruction.Collector.Finalize] rather than
+// in the system instruction.
+func (f *Flow) preprocessRouting(ctx agent.InvocationContext, req *model.LLMRequest, collector *dynamicinstruction.Collector) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		// apply request processor functions to the request in the configured order.
 		for _, processor := range f.RequestProcessors {
@@ -1117,11 +1133,8 @@ func (f *Flow) preprocessRouting(ctx agent.InvocationContext, req *model.LLMRequ
 		}
 
 		toolCtx := ctx
-		var collector *dynamicinstruction.Collector
-		if route {
-			var cctx context.Context
-			cctx, collector = dynamicinstruction.NewCollector(ctx)
-			toolCtx = ctx.WithContext(cctx)
+		if collector != nil {
+			toolCtx = ctx.WithContext(collector.Attach(ctx))
 		}
 		if err := toolPreprocess(toolCtx, req, f.Tools); err != nil {
 			yield(nil, err)

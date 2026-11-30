@@ -16,6 +16,7 @@ package preloadmemorytool_test
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"testing"
 
@@ -25,8 +26,10 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/exp/dynamicinstruction"
+	idynamicinstruction "google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/memory"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -43,6 +46,22 @@ func (echoMemory) SearchMemory(_ context.Context, req *memory.SearchRequest) (*m
 	return &memory.SearchResponse{Memories: []memory.Entry{{
 		Content: genai.NewContentFromText("remembered about "+req.Query, genai.RoleUser),
 	}}}, nil
+}
+
+// insertedRecorder records, for each request, which contents the model is
+// told were inserted by the flow.
+type insertedRecorder struct {
+	*testutil.MockModel
+	inserted [][]bool
+}
+
+func (r *insertedRecorder) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	var marks []bool
+	for _, c := range req.Contents {
+		marks = append(marks, idynamicinstruction.IsInserted(ctx, c))
+	}
+	r.inserted = append(r.inserted, marks)
+	return r.MockModel.GenerateContent(ctx, req, stream)
 }
 
 // TestPreloadMemoryTool_Routing runs two turns with different queries and
@@ -66,8 +85,9 @@ func TestPreloadMemoryTool_Routing(t *testing.T) {
 				genai.NewContentFromText("reply one", genai.RoleModel),
 				genai.NewContentFromText("reply two", genai.RoleModel),
 			}}
+			rec := &insertedRecorder{MockModel: mock}
 			a, err := llmagent.New(llmagent.Config{
-				Name: "helper", Model: mock, Instruction: "Be helpful.",
+				Name: "helper", Model: rec, Instruction: "Be helpful.",
 				Tools: []tool.Tool{preloadmemorytool.New()},
 			})
 			if err != nil {
@@ -95,6 +115,17 @@ func TestPreloadMemoryTool_Routing(t *testing.T) {
 			}
 
 			first, second := mock.Requests[0], mock.Requests[1]
+			// The model is told which contents are request-only, and only
+			// those: the memories just before the user turn.
+			for i, req := range mock.Requests {
+				want := make([]bool, len(req.Contents))
+				if tc.route {
+					want[len(want)-2] = true
+				}
+				if diff := cmp.Diff(want, rec.inserted[i]); diff != "" {
+					t.Errorf("request %d inserted marks (-want +got):\n%s", i, diff)
+				}
+			}
 			if !tc.route {
 				for i, req := range mock.Requests {
 					si := textOf(req.Config.SystemInstruction)

@@ -35,7 +35,8 @@ func TestExampleTool_ProcessRequest_Routed(t *testing.T) {
 	}
 	query := genai.NewContentFromText("test_query", genai.RoleUser)
 	req := &model.LLMRequest{Contents: []*genai.Content{query}}
-	cctx, collector := dynamicinstruction.NewCollector(t.Context())
+	collector := &dynamicinstruction.Collector{}
+	cctx := collector.Attach(t.Context())
 	if err := et.ProcessRequest(&mockToolContext{Context: cctx, userContent: query}, req); err != nil {
 		t.Fatalf("ProcessRequest() error = %v", err)
 	}

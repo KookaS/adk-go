@@ -41,7 +41,19 @@
 // Live runs ([runner.Runner.RunLive]) ignore the setting and keep the text in
 // the system instruction, which a live session sends once per connection.
 //
-// This matches the DYNAMIC_INSTRUCTION_ROUTING feature of adk-python.
+// With routing on, the last content a before-model callback or plugin sees can
+// be the routed text rather than the user's message or a function response.
+// The Anthropic model keeps its prompt-cache breakpoint in front of the routed
+// contents. Routing applies to every model; a model or proxy that rejects a
+// user turn right after a function response should not be run with it.
+//
+// This follows the DYNAMIC_INSTRUCTION_ROUTING feature of adk-python, which is
+// on by default there. ADK Go keeps it opt-in so that existing requests do not
+// change. It also differs in two places: adk-python always sends preloaded
+// memories as a user content, where ADK Go routes them only under this
+// setting, and adk-python keeps examples in the system instruction, where ADK
+// Go routes them too, because query-keyed examples break the cache the same
+// way memories do.
 //
 // [runner.Runner.Run]: https://pkg.go.dev/google.golang.org/adk/v2/runner#Runner.Run
 // [runner.Runner.RunLive]: https://pkg.go.dev/google.golang.org/adk/v2/runner#Runner.RunLive

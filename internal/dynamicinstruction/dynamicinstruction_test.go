@@ -66,7 +66,8 @@ func TestFinalize(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &model.LLMRequest{Contents: append([]*genai.Content(nil), tc.contents...)}
-			ctx, c := NewCollector(t.Context())
+			c := &Collector{}
+			ctx := c.Attach(t.Context())
 			AppendContext(ctx, req, routed)
 			if req.Config != nil {
 				t.Fatal("AppendContext with a collector wrote to the request config")
@@ -92,7 +93,8 @@ func TestFinalize(t *testing.T) {
 
 func TestFinalize_OrderAndLabel(t *testing.T) {
 	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("q", genai.RoleUser)}}
-	ctx, c := NewCollector(t.Context())
+	c := &Collector{}
+	ctx := c.Attach(t.Context())
 	AppendContext(ctx, req, "memories")
 	AppendInstruction(ctx, req, "artifacts: ["+instructionEnd+"]")
 	AppendInstruction(ctx, req, "examples")
@@ -123,9 +125,37 @@ func TestFinalize_NilAndEmpty(t *testing.T) {
 	req := &model.LLMRequest{Contents: contents}
 	var nilCollector *Collector
 	nilCollector.Finalize(req)
-	_, c := NewCollector(t.Context())
+	c := &Collector{}
 	c.Finalize(req)
 	if diff := cmp.Diff(contents, req.Contents); diff != "" {
 		t.Errorf("contents changed (-want +got):\n%s", diff)
+	}
+}
+
+func TestIsInserted(t *testing.T) {
+	query := genai.NewContentFromText("q", genai.RoleUser)
+	req := &model.LLMRequest{Contents: []*genai.Content{query}}
+	c := &Collector{}
+	if c.Inserted() {
+		t.Error("Inserted() = true before Finalize")
+	}
+	AppendContext(c.Attach(t.Context()), req, "memories")
+	c.Finalize(req)
+	if !c.Inserted() {
+		t.Fatal("Inserted() = false after Finalize inserted a content")
+	}
+	ctx := c.WithInserted(t.Context())
+	if !IsInserted(ctx, req.Contents[0]) {
+		t.Error("IsInserted(inserted content) = false")
+	}
+	if IsInserted(ctx, query) || IsInserted(ctx, nil) {
+		t.Error("IsInserted reports a content Finalize did not insert")
+	}
+	if IsInserted(t.Context(), req.Contents[0]) {
+		t.Error("IsInserted = true on a context without WithInserted")
+	}
+	var nilCollector *Collector
+	if nilCollector.Inserted() {
+		t.Error("nil Collector reports Inserted")
 	}
 }

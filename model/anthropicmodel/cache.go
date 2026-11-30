@@ -30,14 +30,25 @@ func toCacheControlParam(cfg *PromptCacheConfig) anthropic.CacheControlEphemeral
 	return cc
 }
 
+// blockPos is the position of a content block within a message list: block
+// index block of message index message.
+type blockPos struct {
+	message, block int
+}
+
 // applyCacheBreakpoints attaches ephemeral cache_control breakpoints to the
 // last tool definition, the system instruction block, and the last cacheable
-// (non-thinking) block in messages, matching adk-python's _apply_cache_breakpoints.
+// (non-thinking) block in messages before end, matching adk-python's
+// _apply_cache_breakpoints. Blocks from end on are request-only and change
+// every turn, so a breakpoint after them would cache a prefix the next request
+// never repeats; adk-python stops at the first transient message the same way
+// (anthropic_llm.py, cache_end).
 func applyCacheBreakpoints(
 	cacheCfg *PromptCacheConfig,
 	system []anthropic.TextBlockParam,
 	messages []anthropic.MessageParam,
 	tools []anthropic.ToolUnionParam,
+	end blockPos,
 ) []anthropic.TextBlockParam {
 	if cacheCfg == nil {
 		return system
@@ -48,7 +59,7 @@ func applyCacheBreakpoints(
 		tools[len(tools)-1].OfTool.CacheControl = cc
 	}
 
-	markLastCacheableMessageBlock(messages, cc)
+	markLastCacheableMessageBlock(messages, cc, end)
 
 	if len(system) > 0 {
 		system[len(system)-1].CacheControl = cc
@@ -56,9 +67,12 @@ func applyCacheBreakpoints(
 	return system
 }
 
-func markLastCacheableMessageBlock(messages []anthropic.MessageParam, cc anthropic.CacheControlEphemeralParam) {
-	for _, message := range slices.Backward(messages) {
+func markLastCacheableMessageBlock(messages []anthropic.MessageParam, cc anthropic.CacheControlEphemeralParam, end blockPos) {
+	for i, message := range slices.Backward(messages[:min(end.message+1, len(messages))]) {
 		blocks := message.Content
+		if i == end.message {
+			blocks = blocks[:min(end.block, len(blocks))]
+		}
 		for j := len(blocks) - 1; j >= 0; j-- {
 			block := &blocks[j]
 			// Claude rejects cache_control on thinking and redacted_thinking blocks.
