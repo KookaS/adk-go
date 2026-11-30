@@ -266,7 +266,15 @@ func (t *artifactsTool) processLoadArtifactsFunctionCall(ctx agent.Context, req 
 	if len(req.Contents) == 0 {
 		return nil
 	}
-	responses := slices.DeleteFunc(utils.FunctionResponses(req.Contents[len(req.Contents)-1]), func(response *genai.FunctionResponse) bool {
+	last := len(req.Contents) - 1
+	// An agent with a StaticInstruction carries its instruction as a user
+	// turn placed after the latest function response, so look past it.
+	// adk-python reads contents[-1] here (load_artifacts_tool.py:532) and
+	// misses the response in that case.
+	if last > 0 && utils.IsInstructionTurn(req.Contents[last]) {
+		last--
+	}
+	responses := slices.DeleteFunc(utils.FunctionResponses(req.Contents[last]), func(response *genai.FunctionResponse) bool {
 		return response.Name != t.Name()
 	})
 	// Like Python, keep other calls' results when a parallel response is

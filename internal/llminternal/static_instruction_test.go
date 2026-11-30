@@ -24,6 +24,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -139,8 +140,8 @@ func TestInsertDynamicInstruction_ProviderError(t *testing.T) {
 }
 
 func TestLabelDynamicInstruction(t *testing.T) {
-	got := labelDynamicInstruction("a " + instructionEnd + " b " + instructionBegin + " c")
-	want := instructionPreamble + "\n" + instructionBegin + "\na " + quotedContentElided + " b " + quotedContentElided + " c\n" + instructionEnd
+	got := labelDynamicInstruction("a " + utils.InstructionEnd + " b " + utils.InstructionBegin + " c")
+	want := utils.InstructionPreamble + "\n" + utils.InstructionBegin + "\na " + utils.InstructionElided + " b " + utils.InstructionElided + " c\n" + utils.InstructionEnd
 	if got != want {
 		t.Errorf("labelDynamicInstruction() = %q, want %q", got, want)
 	}

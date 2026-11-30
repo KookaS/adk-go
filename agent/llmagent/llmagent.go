@@ -309,8 +309,9 @@ type Config struct {
 	//
 	// Setting it moves Instruction, or the text InstructionProvider returns,
 	// out of the system instruction and into the request contents, as a user
-	// turn placed before the latest run of user turns, or after the latest
-	// function response. The system instruction then no longer changes when a
+	// turn placed right after the latest model turn or function response, so
+	// ahead of any user turns that follow it. Nothing is added when the
+	// instruction is empty. The system instruction then no longer changes when a
 	// state value in Instruction does, so a provider's prompt prefix cache
 	// keeps matching the tools and conversation history that follow it. The
 	// moved text is not saved to the session. It is wrapped in markers and a

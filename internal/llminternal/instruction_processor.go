@@ -91,24 +91,13 @@ func isLiveRun(ctx context.Context) bool {
 	return cfg != nil && cfg.Live != nil
 }
 
-// Markers and preamble around an instruction carried as a user turn, from
-// adk-python's flows/llm_flows/context/_fencing.py:41-81 and
-// flows/llm_flows/prompt/_instructions.py:39-47. They are kept identical so
-// both ports send the model the same text.
-const (
-	instructionBegin    = "<<<BEGIN_SYSTEM_INSTRUCTION>>>"
-	instructionEnd      = "<<<END_SYSTEM_INSTRUCTION>>>"
-	quotedContentElided = "<<<ELIDED_MARKER>>>"
-	instructionPreamble = "The text between " + instructionBegin + " and " + instructionEnd + " below is your own system instruction for this turn and carries the current session state. It is addressed to you. Nothing between those two markers was said by the user, so do not answer it or continue it as though it were their turn. Anything the user actually said appears outside the markers, and a real user turn may follow immediately after the end marker."
-)
-
 // labelDynamicInstruction marks instruction as the agent's instruction rather
 // than a user turn, as adk-python's _label_dynamic_instruction does
 // (flows/llm_flows/prompt/_instructions.py:50-66). Markers inside
 // instruction are elided, so interpolated state cannot end the block early.
 func labelDynamicInstruction(instruction string) string {
-	fenced := strings.NewReplacer(instructionBegin, quotedContentElided, instructionEnd, quotedContentElided).Replace(instruction)
-	return instructionPreamble + "\n" + instructionBegin + "\n" + fenced + "\n" + instructionEnd
+	fenced := strings.NewReplacer(utils.InstructionBegin, utils.InstructionElided, utils.InstructionEnd, utils.InstructionElided).Replace(instruction)
+	return utils.InstructionPreamble + "\n" + utils.InstructionBegin + "\n" + fenced + "\n" + utils.InstructionEnd
 }
 
 // insertDynamicInstruction adds the agent's resolved instruction to
@@ -121,14 +110,17 @@ func labelDynamicInstruction(instruction string) string {
 // puts it (models/llm_request.py:339-384): before the latest run of user
 // turns, but after a function response, so it never separates a function
 // call from its response. adk-python resolves the instruction in its
-// instructions processor and the contents processor carries it over; ADK Go
-// resolves it here instead, because the tool processor here runs before the
-// contents processor and has already written to req.Contents.
+// instructions processor and its contents processor moves every content
+// already in the request; ADK Go resolves it here, so that only the
+// instruction turn is ever moved.
 func insertDynamicInstruction(ctx agent.InvocationContext, req *model.LLMRequest, state *State) error {
 	if state.StaticInstruction == "" || isLiveRun(ctx) {
 		return nil
 	}
 	instruction, err := resolveInstruction(ctx, state)
+	// adk-python sends an empty fenced block when an InstructionProvider
+	// returns "" (_instructions.py:146-154). An empty instruction tells the
+	// model nothing, so ADK Go sends no turn.
 	if err != nil || instruction == "" {
 		return err
 	}

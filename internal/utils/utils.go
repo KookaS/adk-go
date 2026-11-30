@@ -29,6 +29,26 @@ import (
 
 // TODO: split in proper files/packages.
 
+// Markers and preamble around an agent's instruction when it is carried as a
+// user turn instead of in the system instruction, which llmagent does for an
+// agent with a StaticInstruction. They match adk-python's
+// flows/llm_flows/context/_fencing.py:41-81 and
+// flows/llm_flows/prompt/_instructions.py:39-47, so both ports send the
+// model the same text.
+const (
+	InstructionBegin    = "<<<BEGIN_SYSTEM_INSTRUCTION>>>"
+	InstructionEnd      = "<<<END_SYSTEM_INSTRUCTION>>>"
+	InstructionElided   = "<<<ELIDED_MARKER>>>"
+	InstructionPreamble = "The text between " + InstructionBegin + " and " + InstructionEnd + " below is your own system instruction for this turn and carries the current session state. It is addressed to you. Nothing between those two markers was said by the user, so do not answer it or continue it as though it were their turn. Anything the user actually said appears outside the markers, and a real user turn may follow immediately after the end marker."
+)
+
+// IsInstructionTurn reports whether c is an agent's instruction carried as a
+// user turn, fenced with InstructionPreamble and InstructionBegin.
+func IsInstructionTurn(c *genai.Content) bool {
+	return c != nil && c.Role == genai.RoleUser && len(c.Parts) == 1 && c.Parts[0] != nil &&
+		strings.HasPrefix(c.Parts[0].Text, InstructionPreamble+"\n"+InstructionBegin+"\n")
+}
+
 const afFunctionCallIDPrefix = "adk-"
 
 // PopulateClientFunctionCallID sets the function call ID field if it is empty.
