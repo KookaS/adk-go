@@ -31,8 +31,21 @@ func toCacheControlParam(cfg *PromptCacheConfig) anthropic.CacheControlEphemeral
 }
 
 // applyCacheBreakpoints attaches ephemeral cache_control breakpoints to the
-// last tool definition, the system instruction block, and the last cacheable
-// (non-thinking) block in messages, matching adk-python's _apply_cache_breakpoints.
+// last tool definition, the system instruction block, the last cacheable
+// (non-thinking) block in messages, and the last cacheable block before the
+// most recent assistant message. That makes four, Claude's per-request limit.
+//
+// The first three match adk-python's _apply_cache_breakpoints. Claude finds a
+// previously written prefix by looking back about 20 blocks from each
+// breakpoint, so when one step adds more blocks than that (a model turn
+// calling twelve tools adds twelve tool_use and twelve tool_result blocks),
+// the moving end-of-conversation breakpoint alone misses the prefix the
+// previous request wrote. The fourth breakpoint sits at the end of the
+// conversation before the last model turn, which is where the previous
+// request put its conversation breakpoint when that request was this model's
+// call, so that prefix is read however many blocks the model turn and its
+// tool results added.
+// adk-python accepts the miss instead and uses only three breakpoints.
 func applyCacheBreakpoints(
 	cacheCfg *PromptCacheConfig,
 	system []anthropic.TextBlockParam,
@@ -49,11 +62,25 @@ func applyCacheBreakpoints(
 	}
 
 	markLastCacheableMessageBlock(messages, cc)
+	if i := lastAssistantMessageIndex(messages); i > 0 {
+		markLastCacheableMessageBlock(messages[:i], cc)
+	}
 
 	if len(system) > 0 {
 		system[len(system)-1].CacheControl = cc
 	}
 	return system
+}
+
+// lastAssistantMessageIndex returns the index of the last assistant message
+// in messages, or -1 when there is none.
+func lastAssistantMessageIndex(messages []anthropic.MessageParam) int {
+	for i, message := range slices.Backward(messages) {
+		if message.Role == anthropic.MessageParamRoleAssistant {
+			return i
+		}
+	}
+	return -1
 }
 
 func markLastCacheableMessageBlock(messages []anthropic.MessageParam, cc anthropic.CacheControlEphemeralParam) {

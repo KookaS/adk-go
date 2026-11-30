@@ -221,8 +221,12 @@
 // Setting [ClientConfig.PromptCache] enables ephemeral prompt caching with a
 // 5-minute ([PromptCacheTTL5m], the default) or 1-hour ([PromptCacheTTL1h])
 // TTL. Cache control breakpoints are placed on the last tool declaration, the
-// system instruction block, and the last cacheable (non-thinking) content block
-// in `messages`.
+// system instruction block, the last cacheable (non-thinking) content block
+// in `messages`, and the last cacheable block before the most recent assistant
+// message. The fourth keeps the previous request's cached conversation
+// reachable when one model turn and its tool results add more than about 20
+// content blocks, such as a dozen parallel tool calls, which is past the
+// distance Claude looks back from a breakpoint for a cached prefix.
 //
 // Token usage is reported on [model.LLMResponse.UsageMetadata]:
 //

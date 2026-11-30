@@ -2204,7 +2204,14 @@ func TestPromptCaching(t *testing.T) {
 				t.Errorf("last non-thinking message block cache_control = %+v, want ephemeral/%s", textCC, wantTTL)
 			}
 
-			// 4. Verify UsageMetadata and CustomMetadata.
+			// 4. Breakpoint on the last block before the final assistant message.
+			userBlocks, _ := msgs[0].(map[string]any)["content"].([]any)
+			userCC, _ := userBlocks[0].(map[string]any)["cache_control"].(map[string]any)
+			if userCC["type"] != "ephemeral" || userCC["ttl"] != wantTTL {
+				t.Errorf("block before final assistant message cache_control = %+v, want ephemeral/%s", userCC, wantTTL)
+			}
+
+			// 5. Verify UsageMetadata and CustomMetadata.
 			wantUsage := &genai.GenerateContentResponseUsageMetadata{
 				PromptTokenCount:        50 + 1024 + 256,
 				CandidatesTokenCount:    10,
