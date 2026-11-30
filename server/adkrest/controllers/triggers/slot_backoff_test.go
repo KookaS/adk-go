@@ -322,3 +322,28 @@ func TestRetryWaitsBehindNewcomer(t *testing.T) {
 	t.Logf("throttled-app done at %v, other-app done at %v",
 		aDone.Round(time.Millisecond), bDone.Round(time.Millisecond))
 }
+
+// TestNegativeRetriesFreesSlot: a slot taken before the retry loop must be
+// freed even when the loop never runs (MaxRetries below 0), or the next
+// delivery blocks forever.
+func TestNegativeRetriesFreesSlot(t *testing.T) {
+	for _, h := range slotHandlers {
+		t.Run(h.name, func(t *testing.T) {
+			a := funcAgent(t, "test-agent", func() error { return nil })
+			serve := h.handler(agent.NewSingleLoader(a), triggers.TriggerConfig{
+				MaxConcurrentRuns: 1, MaxRetries: -1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond,
+			})
+			done := make(chan struct{})
+			go func() {
+				serve(httptest.NewRecorder(), h.request(t, "test-agent"))
+				serve(httptest.NewRecorder(), h.request(t, "test-agent"))
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the second delivery is still waiting for the only slot")
+			}
+		})
+	}
+}
