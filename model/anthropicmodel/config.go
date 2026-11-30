@@ -96,6 +96,9 @@ const (
 // cache control breakpoints are placed on the last tool declaration, the
 // system instruction block, and the last non-thinking content block in the
 // conversation history.
+//
+// Without one, a runner's ContextCache turns the same breakpoints on; see the
+// package documentation.
 type PromptCacheConfig struct {
 	// TTL is the cache lifetime ("5m" or "1h"). When empty, PromptCacheTTL5m is used.
 	TTL PromptCacheTTL
@@ -154,7 +157,9 @@ type ClientConfig struct {
 	// Effort configures Claude's output_config.effort ("low", "medium", "high", "xhigh", "max").
 	Effort Effort
 
-	// PromptCache enables Claude ephemeral prompt caching when non-nil.
+	// PromptCache enables Claude ephemeral prompt caching when non-nil. It
+	// takes precedence over a runner's ContextCache, which turns caching on
+	// when PromptCache is nil.
 	PromptCache *PromptCacheConfig
 
 	// Logger is the structured logger used for warnings (such as skipped unsupported content).

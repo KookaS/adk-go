@@ -62,7 +62,7 @@ func (m *anthropicModel) buildMessageParams(
 		return anthropic.MessageNewParams{}, nil, false, err
 	}
 
-	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools)
+	systemBlocks = applyCacheBreakpoints(resolvePromptCache(m.promptCache, req), systemBlocks, messages, tools)
 
 	outputConfig, unwrapOutput, err := buildOutputConfigParam(m.effort, req.Config)
 	if err != nil {

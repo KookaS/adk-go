@@ -224,6 +224,20 @@
 // system instruction block, and the last cacheable (non-thinking) content block
 // in `messages`.
 //
+// A runner's ContextCache ([google.golang.org/adk/v2/runner.Config.ContextCache],
+// a [model.ContextCacheConfig]) turns on the same breakpoints when
+// [ClientConfig.PromptCache] is nil, because Claude has no implicit caching and
+// an uncached prompt is billed at the full input rate on every turn. The
+// config's TTL picks the lifetime: an hour or more selects [PromptCacheTTL1h],
+// anything shorter (including the zero value) selects [PromptCacheTTL5m]. A
+// request is left uncached when the agent's previous request reported fewer
+// prompt tokens than [model.ContextCacheConfig.MinTokens]; the first request
+// has no previous count and is cached. CacheIntervals and CreateHTTPOptions do
+// not apply, since Claude has no cache resource to create or replace. A
+// non-nil [ClientConfig.PromptCache] always wins and ignores MinTokens. Cache
+// reads are billed at a fraction of the input rate, and cache writes at a
+// premium, so a ContextCache on a Claude agent now changes the bill.
+//
 // Token usage is reported on [model.LLMResponse.UsageMetadata]:
 //
 //   - `PromptTokenCount`: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
@@ -295,8 +309,10 @@
 //   - Provider-level `Effort` and `PromptCache`: Because `model.LLMRequest` and
 //     `genai.GenerateContentConfig` are shared across providers in `adk-go`,
 //     Claude's `Effort` and `PromptCacheConfig` are configured on
-//     [ClientConfig] rather than via a `GenerateContentConfig` subclass or
-//     `LLMRequest.CacheConfig`.
+//     [ClientConfig] rather than via a `GenerateContentConfig` subclass.
+//     `LLMRequest.CacheConfig` (from a runner's ContextCache) also turns
+//     prompt caching on when `PromptCache` is nil, as in adk-python, and
+//     `PromptCache` wins when both are set.
 //   - Structured output via `output_config.format`: `ResponseSchema` and
 //     `ResponseJsonSchema` are sent through Claude's native
 //     `output_config.format` JSON schema parameter rather than converted into a

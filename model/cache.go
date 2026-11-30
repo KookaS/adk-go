@@ -38,7 +38,11 @@ const maxCacheIntervals = 100
 // explicit context caching (such as Gemini 4) has its requests sent without an
 // explicit cache. The Gemini model in [google.golang.org/adk/v2/model/gemini]
 // supports caching, and its package documentation says when a cache is created
-// and reused.
+// and reused. The Claude model in
+// [google.golang.org/adk/v2/model/anthropicmodel] has no cache to create: it
+// marks cache breakpoints on the request instead, unless its own PromptCache
+// config is set, and its package documentation says how this config maps to
+// them.
 //
 // The bookkeeping that carries a cache from one request to the next is the
 // [CacheMetadata] on each model response, which the session stores with the
