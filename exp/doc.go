@@ -30,6 +30,9 @@
 //     typed questions with probability distributions
 //   - [google.golang.org/adk/v2/exp/classifier/typesafe]: a classifier backed
 //     by TypeSafe's Jev decision models
+//   - [google.golang.org/adk/v2/exp/dynamicinstruction]: sends the per-turn
+//     text of built-in tools as user contents rather than in the system
+//     instruction, so that prompt caches keep hitting
 //   - [google.golang.org/adk/v2/exp/fallbackmodel]: a model that tries a list
 //     of models in order, moving on when one fails with a retriable status
 //   - [google.golang.org/adk/v2/exp/vertexairagtool]: a tool that grounds responses

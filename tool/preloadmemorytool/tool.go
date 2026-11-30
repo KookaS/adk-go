@@ -17,7 +17,8 @@
 //
 // Unlike loadmemorytool which is called explicitly by the model, this tool
 // runs automatically for each LLM request and injects relevant memory context
-// into the system instructions.
+// into the system instructions, or into a user content before the current turn
+// when [google.golang.org/adk/v2/exp/dynamicinstruction] routing is enabled.
 package preloadmemorytool
 
 import (
@@ -26,7 +27,7 @@ import (
 	"time"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/utils"
+	"google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/model"
 )
@@ -101,7 +102,7 @@ func (t *preloadMemoryTool) ProcessRequest(ctx agent.Context, req *model.LLMRequ
 		return nil
 	}
 
-	utils.AppendInstructions(req, fmt.Sprintf(preloadInstructions, memoryText))
+	dynamicinstruction.AppendContext(ctx, req, fmt.Sprintf(preloadInstructions, memoryText))
 	return nil
 }
 

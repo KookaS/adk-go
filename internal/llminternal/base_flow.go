@@ -40,6 +40,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
@@ -532,7 +533,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		nreq := &model.LLMRequest{
 			Model: f.Model.Name(),
 		}
-		for ev, err := range f.preprocess(ctx, nreq) {
+		// A live session sends the system instruction once per connection and
+		// does not resend history on resumption, so tool text stays in the
+		// system instruction there, as in adk-python.
+		for ev, err := range f.preprocessRouting(ctx, nreq, false) {
 			if err != nil {
 				sess.pushError(err)
 				return
@@ -1090,6 +1094,14 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 }
 
 func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) iter.Seq2[*session.Event, error] {
+	return f.preprocessRouting(ctx, req, dynamicinstruction.RoutingEnabled(ctx))
+}
+
+// preprocessRouting is preprocess with the routing of tools' per-turn text
+// decided by the caller. When route is true, that text reaches req as user
+// contents placed by [dynamicinstruction.Collector.Finalize] rather than in the
+// system instruction.
+func (f *Flow) preprocessRouting(ctx agent.InvocationContext, req *model.LLMRequest, route bool) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		// apply request processor functions to the request in the configured order.
 		for _, processor := range f.RequestProcessors {
@@ -1104,14 +1116,24 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 			}
 		}
 
-		if err := toolPreprocess(ctx, req, f.Tools); err != nil {
+		toolCtx := ctx
+		var collector *dynamicinstruction.Collector
+		if route {
+			var cctx context.Context
+			cctx, collector = dynamicinstruction.NewCollector(ctx)
+			toolCtx = ctx.WithContext(cctx)
+		}
+		if err := toolPreprocess(toolCtx, req, f.Tools); err != nil {
 			yield(nil, err)
 			return
 		}
-		if err := toolsetPreprocess(ctx, req); err != nil {
+		if err := toolsetPreprocess(toolCtx, req); err != nil {
 			yield(nil, err)
 			return
 		}
+		// Tools have run, so a tool reading the last content (load_artifacts
+		// looks for its own function response there) saw it unchanged.
+		collector.Finalize(req)
 	}
 }
 

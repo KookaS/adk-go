@@ -33,6 +33,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
+	"google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -236,13 +237,13 @@ func (t *artifactsTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest)
 	if err != nil {
 		return fmt.Errorf("failed to list artifacts: %w", redact(err))
 	}
-	if err := appendInitialInstructions(req, listed.FileNames); err != nil {
+	if err := appendInitialInstructions(ctx, req, listed.FileNames); err != nil {
 		return err
 	}
 	return t.processLoadArtifactsFunctionCall(ctx, req, listed.FileNames)
 }
 
-func appendInitialInstructions(req *model.LLMRequest, artifactNames []string) error {
+func appendInitialInstructions(ctx context.Context, req *model.LLMRequest, artifactNames []string) error {
 	if len(artifactNames) == 0 {
 		return nil
 	}
@@ -258,7 +259,7 @@ func appendInitialInstructions(req *model.LLMRequest, artifactNames []string) er
 			" should first load it. You must always load an artifact to access its"+
 			" content, even if it has been loaded before.", string(artifactNamesJSON))
 
-	utils.AppendInstructions(req, instructions)
+	dynamicinstruction.AppendInstruction(ctx, req, instructions)
 	return nil
 }
 

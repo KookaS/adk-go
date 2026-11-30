@@ -26,7 +26,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/utils"
+	"google.golang.org/adk/v2/internal/dynamicinstruction"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -113,7 +113,7 @@ func (s exampleTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) er
 	}
 
 	instruction := buildExamplesSystemInstruction(examples, req.Model)
-	utils.AppendInstructions(req, instruction)
+	dynamicinstruction.AppendInstruction(ctx, req, instruction)
 	return nil
 }
 
