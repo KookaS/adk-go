@@ -100,6 +100,10 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return
 		}
 		req.Contents = append(req.Contents, contents...)
+		if err := insertDynamicInstruction(ctx, req, state); err != nil {
+			yield(nil, fmt.Errorf("failed to append instructions: %w", err))
+			return
+		}
 		// If the conversation history concludes on a model turn, inject a synthetic user
 		// continuation turn so the model keeps producing output rather than returning an
 		// empty response. (Mirrors maybeAppendUserContent in model/gemini and

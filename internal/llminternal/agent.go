@@ -65,6 +65,7 @@ type State struct {
 
 	Instruction               string
 	InstructionProvider       InstructionProvider
+	StaticInstruction         string
 	GlobalInstruction         string
 	GlobalInstructionProvider InstructionProvider
 

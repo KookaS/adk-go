@@ -94,6 +94,7 @@ func New(cfg Config) (agent.Agent, error) {
 			IncludeContents:           llminternal.IncludeContents(cfg.IncludeContents),
 			Instruction:               cfg.Instruction,
 			InstructionProvider:       llminternal.InstructionProvider(cfg.InstructionProvider),
+			StaticInstruction:         cfg.StaticInstruction,
 			GlobalInstruction:         cfg.GlobalInstruction,
 			GlobalInstructionProvider: llminternal.InstructionProvider(cfg.GlobalInstructionProvider),
 			OutputKey:                 cfg.OutputKey,
@@ -301,6 +302,32 @@ type Config struct {
 	// If you need to inject session state variables, use
 	// util/instructionutil.InjectSessionState helper.
 	InstructionProvider InstructionProvider
+	// StaticInstruction is instruction text that stays the same from one
+	// model call to the next. It is added to the system instruction as is,
+	// after GlobalInstruction, with no {key} placeholder substitution. Empty
+	// means unset.
+	//
+	// Setting it moves Instruction, or the text InstructionProvider returns,
+	// out of the system instruction and into the request contents, as a user
+	// turn placed before the latest run of user turns, or after the latest
+	// function response. The system instruction then no longer changes when a
+	// state value in Instruction does, so a provider's prompt prefix cache
+	// keeps matching the tools and conversation history that follow it. The
+	// moved text is not saved to the session. It is wrapped in markers and a
+	// preamble telling the model that it is the agent's own instruction, not
+	// something the user said.
+	//
+	// GlobalInstruction stays in the system instruction, ahead of
+	// StaticInstruction, so a GlobalInstruction whose placeholders resolve to
+	// new values still changes the prefix.
+	//
+	// In a live run (runner.RunLive), Instruction stays in the system
+	// instruction, after StaticInstruction: the Live API does not cache on the
+	// request prefix, and some live models drop history turns.
+	//
+	// StaticInstruction does not turn on explicit context caching by itself;
+	// see runner.Config.ContextCache for that.
+	StaticInstruction string
 
 	// GlobalInstruction is the instruction for all agents in the entire
 	// agent tree.

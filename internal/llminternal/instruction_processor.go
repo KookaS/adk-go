@@ -30,6 +30,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -64,12 +65,87 @@ func instructionsRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 			return
 		}
 
+		state := llmAgent.internal()
+		if state.StaticInstruction != "" {
+			// Sent as is, as adk-python's _build_instructions does
+			// (flows/llm_flows/prompt/_instructions.py:130-139).
+			utils.AppendInstructions(req, state.StaticInstruction)
+			if !isLiveRun(ctx) {
+				// ContentsRequestProcessor places the agent's instruction in
+				// the contents instead; see insertDynamicInstruction.
+				return
+			}
+		}
+
 		// Append agent's instruction
-		if err := appendInstructions(ctx, req, llmAgent.internal()); err != nil {
+		if err := appendInstructions(ctx, req, state); err != nil {
 			yield(nil, fmt.Errorf("failed to append instructions: %w", err))
 			return
 		}
 	}
+}
+
+// isLiveRun reports whether ctx belongs to a live (bidirectional) run.
+func isLiveRun(ctx context.Context) bool {
+	cfg := runconfig.FromContext(ctx)
+	return cfg != nil && cfg.Live != nil
+}
+
+// Markers and preamble around an instruction carried as a user turn, from
+// adk-python's flows/llm_flows/context/_fencing.py:41-81 and
+// flows/llm_flows/prompt/_instructions.py:39-47. They are kept identical so
+// both ports send the model the same text.
+const (
+	instructionBegin    = "<<<BEGIN_SYSTEM_INSTRUCTION>>>"
+	instructionEnd      = "<<<END_SYSTEM_INSTRUCTION>>>"
+	quotedContentElided = "<<<ELIDED_MARKER>>>"
+	instructionPreamble = "The text between " + instructionBegin + " and " + instructionEnd + " below is your own system instruction for this turn and carries the current session state. It is addressed to you. Nothing between those two markers was said by the user, so do not answer it or continue it as though it were their turn. Anything the user actually said appears outside the markers, and a real user turn may follow immediately after the end marker."
+)
+
+// labelDynamicInstruction marks instruction as the agent's instruction rather
+// than a user turn, as adk-python's _label_dynamic_instruction does
+// (flows/llm_flows/prompt/_instructions.py:50-66). Markers inside
+// instruction are elided, so interpolated state cannot end the block early.
+func labelDynamicInstruction(instruction string) string {
+	fenced := strings.NewReplacer(instructionBegin, quotedContentElided, instructionEnd, quotedContentElided).Replace(instruction)
+	return instructionPreamble + "\n" + instructionBegin + "\n" + fenced + "\n" + instructionEnd
+}
+
+// insertDynamicInstruction adds the agent's resolved instruction to
+// req.Contents as a user turn when the agent has a StaticInstruction, which
+// keeps the instruction out of the system instruction. It does nothing for an
+// agent without one, and in a live run, where instructionsRequestProcessor
+// keeps the instruction in the system instruction.
+//
+// The turn goes where adk-python's LlmRequest._insert_transient_user_content
+// puts it (models/llm_request.py:339-384): before the latest run of user
+// turns, but after a function response, so it never separates a function
+// call from its response. adk-python resolves the instruction in its
+// instructions processor and the contents processor carries it over; ADK Go
+// resolves it here instead, because the tool processor here runs before the
+// contents processor and has already written to req.Contents.
+func insertDynamicInstruction(ctx agent.InvocationContext, req *model.LLMRequest, state *State) error {
+	if state.StaticInstruction == "" || isLiveRun(ctx) {
+		return nil
+	}
+	instruction, err := resolveInstruction(ctx, state)
+	if err != nil || instruction == "" {
+		return err
+	}
+	content := genai.NewContentFromText(labelDynamicInstruction(instruction), genai.RoleUser)
+
+	i := len(req.Contents)
+	for i > 0 {
+		c := req.Contents[i-1]
+		if c == nil || c.Role != genai.RoleUser || slices.ContainsFunc(c.Parts, func(p *genai.Part) bool {
+			return p != nil && p.FunctionResponse != nil
+		}) {
+			break
+		}
+		i--
+	}
+	req.Contents = slices.Insert(req.Contents, i, content)
+	return nil
 }
 
 // The regex to find placeholders like {variable} or {artifact.file_name}.
@@ -83,27 +159,38 @@ var placeholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
 const literalPlaceholderPrefixes = `$\`
 
 func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
+	if agentState.InstructionProvider == nil && agentState.Instruction == "" {
+		return nil
+	}
+	inst, err := resolveInstruction(ctx, agentState)
+	if err != nil {
+		return err
+	}
+	utils.AppendInstructions(req, inst)
+	return nil
+}
+
+// resolveInstruction returns the agent's instruction: what its
+// InstructionProvider returns, or else its Instruction with session state
+// injected.
+func resolveInstruction(ctx agent.InvocationContext, agentState *State) (string, error) {
 	if agentState.InstructionProvider != nil {
 		instruction, err := agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
 		if err != nil {
-			return fmt.Errorf("failed to evaluate instruction provider: %w", err)
+			return "", fmt.Errorf("failed to evaluate instruction provider: %w", err)
 		}
-
-		utils.AppendInstructions(req, instruction)
-		return nil
+		return instruction, nil
 	}
 
 	if agentState.Instruction == "" {
-		return nil
+		return "", nil
 	}
 
 	inst, err := InjectSessionState(ctx, agentState.Instruction)
 	if err != nil {
-		return fmt.Errorf("failed to inject session state into instruction: %w", err)
+		return "", fmt.Errorf("failed to inject session state into instruction: %w", err)
 	}
-
-	utils.AppendInstructions(req, inst)
-	return nil
+	return inst, nil
 }
 
 func appendGlobalInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
