@@ -44,8 +44,11 @@
 // With routing on, the last content a before-model callback or plugin sees can
 // be the routed text rather than the user's message or a function response.
 // The Anthropic model keeps its prompt-cache breakpoint in front of the routed
-// contents. Routing applies to every model; a model or proxy that rejects a
-// user turn right after a function response should not be run with it.
+// contents. It recognizes them by identity, so a callback or plugin that
+// replaces the request's contents with copies makes the breakpoint fall after
+// the routed text again, so the next request misses the cache entry. Routing
+// applies to every model; a model or proxy that rejects a user turn right after
+// a function response should not be run with it.
 //
 // This follows the DYNAMIC_INSTRUCTION_ROUTING feature of adk-python, which is
 // on by default there. ADK Go keeps it opt-in so that existing requests do not
