@@ -67,21 +67,19 @@ func (s *inMemoryService) Create(ctx context.Context, req *CreateRequest) (*Crea
 		return nil, fmt.Errorf("session %s already exists", req.SessionID)
 	}
 
-	state := req.State
-	if state == nil {
-		state = make(stateMap)
-	}
 	val := &session{
 		id:        key,
-		state:     state,
 		updatedAt: platform.Now(ctx),
 	}
 
 	s.sessions.Set(encodedKey, val)
-	appDelta, userDelta, _ := sessionutils.ExtractStateDeltas(req.State)
+	// Store only the session-scoped delta: app: and user: keys come back
+	// through the merge, and temp: keys belong to one invocation, so they are
+	// never stored, as in the database and Vertex AI services.
+	appDelta, userDelta, sessionDelta := sessionutils.ExtractStateDeltas(req.State)
 	appState := s.updateAppState(appDelta, req.AppName)
 	userState := s.updateUserState(userDelta, req.AppName, req.UserID)
-	val.state = sessionutils.MergeStates(appState, userState, state)
+	val.state = sessionutils.MergeStates(appState, userState, sessionDelta)
 
 	copiedSession := copySessionWithoutStateAndEvents(val)
 	copiedSession.state = maps.Clone(val.state)

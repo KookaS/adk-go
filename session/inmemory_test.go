@@ -887,3 +887,32 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 		})
 	}
 }
+
+// TestInMemoryService_Create_DropsTempKeys checks that temp: keys given to
+// Create are not stored, as the database and Vertex AI services drop them,
+// while session, app: and user: keys are kept.
+func TestInMemoryService_Create_DropsTempKeys(t *testing.T) {
+	ctx := t.Context()
+	svc := session.InMemoryService()
+	created, err := svc.Create(ctx, &session.CreateRequest{
+		AppName: "app", UserID: "u",
+		State: map[string]any{"temp:scratch": "x", "keep": "y", "app:a": 1, "user:u": 2},
+	})
+	if err != nil {
+		t.Fatalf("Create() failed: %v", err)
+	}
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u", SessionID: created.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get() failed: %v", err)
+	}
+	for name, s := range map[string]session.Session{"Create": created.Session, "Get": got.Session} {
+		if _, err := s.State().Get("temp:scratch"); err == nil {
+			t.Errorf("%s: state holds temp:scratch, want it dropped", name)
+		}
+		for _, k := range []string{"keep", "app:a", "user:u"} {
+			if _, err := s.State().Get(k); err != nil {
+				t.Errorf("%s: state lost %q: %v", name, k, err)
+			}
+		}
+	}
+}
