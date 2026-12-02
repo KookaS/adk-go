@@ -178,10 +178,21 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	stateMap := make(map[string]any)
+	// Create drops temp: keys, since they are never stored. They go to the
+	// nested run as its state delta instead, so the sub-agent sees them for
+	// this one invocation, as adk-python's AgentTool does.
+	var tempState map[string]any
 
 	for k, v := range toolCtx.State().All() {
-		// Filter out adk internal states.
-		if !strings.HasPrefix(k, "_adk") {
+		switch {
+		case strings.HasPrefix(k, "_adk"), strings.HasPrefix(k, session.KeyPrefixTemp+"_adk"):
+			// Filter out adk internal states, temp-scoped ones included.
+		case strings.HasPrefix(k, session.KeyPrefixTemp):
+			if tempState == nil {
+				tempState = make(map[string]any)
+			}
+			tempState[k] = v
+		default:
 			stateMap[k] = v
 		}
 	}
@@ -221,7 +232,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		MaxLLMCalls:   maxLLMCalls,
 		HTTPOptions:   httpOptions,
 		Labels:        labels,
-	})
+	}, runner.WithStateDelta(tempState))
 
 	var lastEvent *session.Event
 	// Long-running calls that are never answered before the run ends (e.g. a
