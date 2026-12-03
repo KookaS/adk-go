@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.10.0](https://github.com/google/adk-go/compare/v2.9.0...v2.10.0) (2026-12-03)
+
+
+### Features
+
+* **telemetry:** report cache writes on the inference span and add token accounting ([#2698](https://github.com/google/adk-go/issues/2698)) ([51d57ab](https://github.com/google/adk-go/commit/51d57ab694fedbef0a86ef81ab40de91d373db46))
+
+
+### Bug Fixes
+
+* **adkrest:** stamp a timestamp on create-session events sent without one ([#2387](https://github.com/google/adk-go/issues/2387)) ([736713e](https://github.com/google/adk-go/commit/736713ee1bd80d8846e04a9e848b865e53e0a920)), closes [#2386](https://github.com/google/adk-go/issues/2386)
+* **deps:** bump Go to 1.26.11 and agentanalytics x/net to v0.62.0 ([#2717](https://github.com/google/adk-go/issues/2717)) ([b15b94b](https://github.com/google/adk-go/commit/b15b94b7a6cbab5fdb47e215fdf6f889efbac0c7)), closes [#2716](https://github.com/google/adk-go/issues/2716)
+* **session:** tolerate concurrent schema creation during migration ([#2565](https://github.com/google/adk-go/issues/2565)) ([f84db98](https://github.com/google/adk-go/commit/f84db98a31d05f9828c71cdf44a530e53f586e0b))
+* **toolsearch:** keep search from ending the turn ([#1946](https://github.com/google/adk-go/issues/1946)) ([db3673f](https://github.com/google/adk-go/commit/db3673f308dd834a51b5b7b204585686c3045a63)), closes [#1945](https://github.com/google/adk-go/issues/1945)
+* **workflow:** serialize activations of the same node ([#2491](https://github.com/google/adk-go/issues/2491)) ([e787c3f](https://github.com/google/adk-go/commit/e787c3f2fbead8c0b47c18838d90b7cc5354add9))
+
 ## [2.9.0](https://github.com/google/adk-go/compare/v2.8.0...v2.9.0) (2026-11-30)
 
 
