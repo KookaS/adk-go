@@ -295,7 +295,9 @@ func agentCard(info *Agent, resourceName string) (card *a2a.AgentCard, name stri
 // endpoint in a top-level url, so it decodes as a 1.0 card with no interface,
 // and a card with 0.3-form securitySchemes does not decode as 1.0 at all. The
 // compatibility parser also accepts 1.0 fields, so such a card keeps its
-// supportedInterfaces.
+// supportedInterfaces. Unlike adk-python, a clean 1.0 card skips that parser,
+// which would map 0.3-only fields such as supportsAuthenticatedExtendedCard
+// onto it.
 //
 // When neither reading yields an interface, the error is the 1.0 decode error
 // if there was one, and a no-interfaces error otherwise. Errors from the 0.3
